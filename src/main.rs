@@ -1,0 +1,1447 @@
+/// calculates BPM and key for mp3 files dropped onto the window or chosen with the Open files button. it will only calculate the the tags
+/// are missing values. BPM and key save automatically. Text and artwork can be edited and saved for the selected track.
+///
+/// we avoid unecessarily converting ID3v2.3 tags to v2.4. we preserve exisitng metadata whereever the library supports it.
+/// new tags are created with ID3v2.3 tags for legacy compatability. we don't update when a BPM and TKEY tag both exist.
+/// 
+/// this code draws the window, holds the track list and starts background work. it uses a thread pool allowing 
+/// concurrent BPM calculations. 
+/// 
+/// the cover art is shown beside the text tags. an image dropped onto the window becomes the new
+/// art of the selected file, and is also only written by Save.
+///
+/// title, artist, album and other text tags can be edited. these edits are only written when the user
+/// presses Save.
+///
+/// TODO: VecDeque for log - prevent unlimited memory growth
+/// TODO: HashSet<PathBuf> - Efficient duplication detection.
+///
+
+mod artwork;
+mod safe_save;
+mod text_tags;
+
+use safe_save::{PendingSaves, edit_tag};
+use text_tags::{Field, TextTags};
+
+use bpm_key::{Config, Key, analyze_file};
+
+use eframe::{egui, icon_data};
+use egui_extras::{Column, TableBuilder};
+use id3::{Tag, TagLike};
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use symphonia::core::codecs::{CODEC_TYPE_MP3, DecoderOptions};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::probe::Hint;
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+const APP_NAME: &str = "BPM Analyser";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const MAX_BPM_THREADS: usize = 4;
+
+const BORDER_WIDTH_LARGE: f32 = 5.0;
+const BORDER_WIDTH_NORMAL: f32 = 1.0;
+
+// change this to make all of the text larger or smaller. rows, columns and text boxes scale with it
+const DEFAULT_FONT_SIZE: f32 = 12.5;
+
+// sizes below were chosen for 12.5 point text
+const FONT_SCALE: f32 = DEFAULT_FONT_SIZE / 12.5;
+
+const TABLE_ROW_HEIGHT: f32 = 26.0 * FONT_SCALE;
+const TEXT_BOX_HEIGHT: f32 = 20.0 * FONT_SCALE;
+
+// space between the window edge and the text in both the file list and the tag editor
+const CONTENT_PADDING: i8 = 16;
+// part of CONTENT_PADDING that lies inside a list row, so the row highlight extends past the text
+const ROW_PADDING: i8 = 8;
+
+// the artwork is as tall as the five rows of tag fields beside it
+const ARTWORK_SIZE: f32 = 5.0 * TEXT_BOX_HEIGHT + 4.0 * TAG_ROW_SPACING;
+const TAG_ROW_SPACING: f32 = 6.0;
+
+// narrower than this, the artwork would push the tag fields out of the window
+const MIN_WINDOW_WIDTH: f32 = 570.0 * FONT_SCALE;
+
+// space around the text in every button
+const BUTTON_PADDING: egui::Vec2 = egui::vec2(16.0, 8.0);
+
+// processing status for background threads
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TrackStatus {
+    Queued,
+    Calculating,
+    Completed,
+    Failed,
+}
+
+// we need them to notify the GUI when file start processing
+enum BpmMessage {
+    Started(usize),
+    Finished(usize, Result<AudioAnalysis, String>),
+    TagsSaved(usize, Result<TextTags, String>),
+    // artwork stored in the file. None means it has none
+    ArtworkLoaded(usize, Result<Option<egui::ColorImage>, String>),
+    // a dropped image that is ready to be saved: the JPEG and its thumbnail
+    ArtworkPrepared(usize, Result<(Vec<u8>, egui::ColorImage), String>),
+}
+
+// artwork that was dropped but not saved yet
+struct NewArtwork {
+    jpeg: Vec<u8>,
+    thumbnail: egui::TextureHandle,
+}
+
+// artwork stored in the selected file
+enum SavedArtwork {
+    Loading,
+    Missing,
+    Unreadable(String),
+    Loaded(egui::TextureHandle),
+}
+
+// bpm keeps any decimals already stored in the file. it is rounded for display. id and calculating is to support background threads
+struct Track {
+    id: usize,
+    path: PathBuf,
+    file_name: String,
+    bpm: Option<f32>,
+    key: Option<String>,
+    status: TrackStatus,
+
+    // text tags as stored in the file, and as edited but not yet saved
+    saved_tags: TextTags,
+    edited_tags: TextTags,
+    // set when the tags could not be read. editing is blocked because saving would fail too
+    tag_error: Option<String>,
+    saving: bool,
+
+    new_artwork: Option<NewArtwork>,
+    // a dropped image is being resized
+    preparing_artwork: bool,
+}
+
+impl Track {
+    fn has_unsaved_edits(&self) -> bool {
+        self.edited_tags.is_changed(&self.saved_tags)
+            || self.new_artwork.is_some()
+            || self.preparing_artwork
+    }
+}
+
+struct AudioAnalysis {
+    bpm: Option<f32>,
+    key: Option<String>,
+}
+
+struct MyApp {
+    tracks: Vec<Track>,
+    message: String,
+
+    bpm_sender: mpsc::Sender<BpmMessage>,
+    bpm_receiver: mpsc::Receiver<BpmMessage>,
+
+    // present while the file picker is open. receives None if nothing was chosen
+    file_picker: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
+
+    next_track_id: usize,
+
+    // Thread pool for concurrent BPM calculations
+    bpm_pool: ThreadPool,
+
+    // track shown in the tag editor
+    selected_track_id: Option<usize>,
+    // only the selected track's artwork is kept in memory, together with its track id
+    saved_artwork: Option<(usize, SavedArtwork)>,
+
+    // closing the window with unsaved edits asks first
+    confirm_close: bool,
+    // the window was asked to close while a tag save was running
+    close_after_save: bool,
+    discard_edits: bool,
+    // the window stays open until these have finished
+    pending_saves: Arc<PendingSaves>,
+}
+
+fn main() -> Result<(), eframe::Error> {
+    let options = eframe::NativeOptions {
+        // ensure the window cannot be resized too small
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([MIN_WINDOW_WIDTH.max(800.0), 600.0])
+            .with_min_inner_size([MIN_WINDOW_WIDTH, 400.0])
+            .with_icon(load_icon()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        &format!("{} v{}", APP_NAME, APP_VERSION),
+        options,
+        Box::new(|cc| {
+            apply_style(&cc.egui_ctx);
+
+            Ok(Box::new(MyApp::default()))
+        }),
+    )
+}
+
+// set the text size and button padding for the whole window
+fn apply_style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        for font in style.text_styles.values_mut() {
+            font.size *= FONT_SCALE;
+        }
+
+        style.spacing.button_padding = BUTTON_PADDING;
+    });
+}
+
+// BPM is shown and saved as a whole number, as the ID3 standard asks for
+fn round_bpm(bpm: f32) -> f32 {
+    bpm.round()
+}
+
+// ID3 allows at most three characters in TKEY: the note, an optional # or b, and m for minor.
+// e.g. "Am", "C", "F#m". The library's default text is the long form, "A minor"
+fn key_tag_text(key: Key) -> String {
+    key.short_name()
+}
+
+// avoid decoding and analysing the same mp3 twice
+fn analyse_audio(path: &std::path::Path) -> Result<AudioAnalysis, Box<dyn std::error::Error>> {
+    let analysis = analyze_file(path, &Config::default())?;
+
+    let bpm = analysis.tempo.map(|tempo| round_bpm(tempo.bpm as f32));
+
+    let key = analysis.key.map(|key| key_tag_text(key.key));
+
+    Ok(AudioAnalysis { bpm, key })
+}
+
+// get the BPM and TKEY tags
+fn read_audio_tags(path: &Path) -> (Option<f32>, Option<String>) {
+    let tag = match Tag::read_from_path(path) {
+        Ok(tag) => tag,
+        Err(_) => return (None, None),
+    };
+
+    let bpm = tag
+        .text_for_frame_id("TBPM")
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0);
+
+    let key = tag
+        .text_for_frame_id("TKEY")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    (bpm, key)
+}
+
+// saves the edited text tags and any new artwork, then reads them back so the GUI shows what the file really holds
+fn save_tags(
+    path: &Path,
+    saved: &TextTags,
+    edited: &TextTags,
+    new_artwork: Option<&[u8]>,
+) -> Result<TextTags, Box<dyn std::error::Error>> {
+    edit_tag(path, |tag| {
+        let text_changed = edited.apply_changes(saved, tag);
+
+        if let Some(jpeg) = new_artwork {
+            artwork::replace_cover(tag, jpeg);
+        }
+
+        text_changed || new_artwork.is_some()
+    })?;
+
+    Ok(TextTags::read(path)?)
+}
+
+fn artwork_thumbnail(bytes: &[u8]) -> Result<egui::ColorImage, Box<dyn std::error::Error>> {
+    let image = artwork::thumbnail(bytes)?;
+    let size = [image.width() as usize, image.height() as usize];
+
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &image))
+}
+
+fn load_artwork(path: &Path) -> Result<Option<egui::ColorImage>, Box<dyn std::error::Error>> {
+    artwork::read_cover(path)?
+        .map(|bytes| artwork_thumbnail(&bytes))
+        .transpose()
+}
+
+fn prepare_artwork(path: &Path) -> Result<(Vec<u8>, egui::ColorImage), Box<dyn std::error::Error>> {
+    let jpeg = artwork::prepare(path)?;
+    let thumbnail = artwork_thumbnail(&jpeg)?;
+
+    Ok((jpeg, thumbnail))
+}
+
+fn artwork_texture(ctx: &egui::Context, image: egui::ColorImage) -> egui::TextureHandle {
+    ctx.load_texture("artwork", image, egui::TextureOptions::LINEAR)
+}
+
+fn update_audio_tags(
+    path: &Path,
+    bpm: Option<f32>,
+    key: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // edit_tag preserves the existing tag version and never writes to the original file directly
+    edit_tag(path, |tag| {
+        // Track whether metadata has changed
+        let mut changed = false;
+
+        // Update BPM only if missing
+        if tag
+            .text_for_frame_id("TBPM")
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .is_none()
+        {
+            if let Some(bpm) = bpm.map(round_bpm) {
+                if bpm.is_finite() && bpm > 0.0 {
+                    tag.set_text("TBPM", format!("{:.0}", bpm));
+                    changed = true;
+                }
+            }
+        }
+
+        // Update musical key only if missing
+        if tag
+            .text_for_frame_id("TKEY")
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            if let Some(key) = key {
+                if !key.trim().is_empty() {
+                    tag.set_text("TKEY", key.to_string());
+                    changed = true;
+                }
+            }
+        }
+
+        // Only write if metadata changed
+        changed
+    })
+}
+
+// check the file is an actual mp3 file using Symphonia
+//TODO: update to decode audio packet rather than just header data
+//TODO: move validation into Rayon worker pool so the GUI remains responsive even during large batches.
+fn is_valid_mp3(path: &Path) -> bool {
+    // Open the file
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+
+    // Create a media stream
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+
+    // Probe the actual audio format
+    let format = match symphonia::default::get_probe().format(
+        &Hint::new(),
+        stream,
+        &Default::default(),
+        &Default::default(),
+    ) {
+        Ok(probed) => probed.format,
+        Err(_) => return false,
+    };
+
+    // Find an MP3 audio track
+    let track = match format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec == CODEC_TYPE_MP3)
+    {
+        Some(track) => track,
+        None => return false,
+    };
+
+    // Check that a decoder can be created
+    symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .is_ok()
+}
+
+// add app icon.
+// the png is embedded in the executable at compile time. there is no runtime dependency
+fn load_icon() -> egui::IconData {
+    let bytes = include_bytes!("../assets/bpm-analyser.png");
+
+    icon_data::from_png_bytes(bytes).expect("Failed to load application icon")
+}
+
+impl Default for MyApp {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+
+        // Create a fixed pool of worker threads
+        let bpm_pool = ThreadPoolBuilder::new()
+            .num_threads(MAX_BPM_THREADS)
+            .build()
+            .expect("Failed to create BPM thread pool");
+
+        Self {
+            tracks: Vec::new(),
+
+            message: "Open MP3 files or drop them onto the window".to_string(),
+
+            bpm_sender: sender,
+            bpm_receiver: receiver,
+            file_picker: None,
+            next_track_id: 0,
+            bpm_pool,
+            selected_track_id: None,
+            saved_artwork: None,
+            confirm_close: false,
+            close_after_save: false,
+            discard_edits: false,
+            pending_saves: Arc::default(),
+        }
+    }
+}
+
+impl MyApp {
+    // validate an mp3 and add it to the list. used by both drag-and-drop and the file picker
+    fn add_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.pending_saves.is_closing() {
+            return;
+        }
+
+        // Validate the actual audio format
+        if !is_valid_mp3(&path) {
+            self.message = "Invalid MP3 file or unsupported audio format".to_string();
+
+            return;
+        }
+
+        // Check file exists
+        if !path.is_file() {
+            self.message = "Invalid MP3 file".to_string();
+
+            return;
+        }
+
+        // Check whether the file is already in the list
+        if self.tracks.iter().any(|track| track.path == path) {
+            return;
+        };
+
+        // Read existing metadata
+        let (bpm, key) = read_audio_tags(&path);
+
+        let (saved_tags, tag_error) = match TextTags::read(&path) {
+            Ok(tags) => (tags, None),
+            Err(error) => (TextTags::default(), Some(error.to_string())),
+        };
+
+        // Determine whether analysis is needed
+        let needs_analysis = bpm.is_none() || key.is_none();
+
+        // Determine initial status
+        let status = if needs_analysis {
+            TrackStatus::Queued
+        } else {
+            TrackStatus::Completed
+        };
+
+        // Assign a unique track ID
+        let track_id = self.next_track_id;
+        self.next_track_id += 1;
+
+        // Extract filename
+        let file_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        // Add track to list
+        self.tracks.push(Track {
+            id: track_id,
+            path: path.clone(),
+            file_name,
+            bpm,
+            key,
+            status,
+            edited_tags: saved_tags.clone(),
+            saved_tags,
+            tag_error,
+            saving: false,
+            new_artwork: None,
+            preparing_artwork: false,
+        });
+
+        // Show the first file in the editor straight away
+        self.selected_track_id.get_or_insert(track_id);
+
+        // Start background analysis if required
+        if needs_analysis {
+            let sender = self.bpm_sender.clone();
+            let ctx = ctx.clone();
+            let pending_saves = Arc::clone(&self.pending_saves);
+
+            self.bpm_pool.spawn(move || {
+                // Don't start new work once the window is closing
+                let Some(save_guard) = pending_saves.begin() else {
+                    return;
+                };
+
+                // Notify GUI that processing has started
+                let _ = sender.send(BpmMessage::Started(track_id));
+
+                ctx.request_repaint();
+
+                // Calculate BPM and key together
+                let result = analyse_audio(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|analysis| {
+                        update_audio_tags(&path, analysis.bpm, analysis.key.as_deref())
+                            .map_err(|error| error.to_string())?;
+
+                        Ok(analysis)
+                    });
+
+                // Send result back to GUI
+                let _ = sender.send(BpmMessage::Finished(track_id, result));
+
+                // Let the window close, then wake the GUI so that it notices
+                drop(save_guard);
+
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    // use a dropped image as the new artwork of the selected track. nothing is written until Save
+    fn add_artwork(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.pending_saves.is_closing() {
+            return;
+        }
+
+        let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|track| Some(track.id) == self.selected_track_id)
+        else {
+            self.message = "Add an MP3 file before dropping artwork".to_string();
+            return;
+        };
+
+        if track.tag_error.is_some() {
+            self.message = format!("The tags in {} can't be edited", track.file_name);
+            return;
+        }
+
+        if track.saving || track.preparing_artwork {
+            self.message = format!("{} is busy. Drop the artwork again", track.file_name);
+            return;
+        }
+
+        track.preparing_artwork = true;
+
+        let track_id = track.id;
+        let sender = self.bpm_sender.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let result = prepare_artwork(&path).map_err(|error| error.to_string());
+
+            let _ = sender.send(BpmMessage::ArtworkPrepared(track_id, result));
+
+            ctx.request_repaint();
+        });
+    }
+
+    // read the selected track's artwork in the background when the selection changes
+    fn load_selected_artwork(&mut self, ctx: &egui::Context) {
+        let Some(track) = self
+            .tracks
+            .iter()
+            .find(|track| Some(track.id) == self.selected_track_id)
+        else {
+            return;
+        };
+
+        if self
+            .saved_artwork
+            .as_ref()
+            .is_some_and(|(id, _)| *id == track.id)
+        {
+            return;
+        }
+
+        let track_id = track.id;
+        self.saved_artwork = Some((track_id, SavedArtwork::Loading));
+
+        let path = track.path.clone();
+        let sender = self.bpm_sender.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let result = load_artwork(&path).map_err(|error| error.to_string());
+
+            let _ = sender.send(BpmMessage::ArtworkLoaded(track_id, result));
+
+            ctx.request_repaint();
+        });
+    }
+
+    // open the native file picker without blocking the GUI
+    fn open_file_picker(&mut self, ctx: &egui::Context, window: &eframe::Frame) {
+        // macOS needs the dialog to be created on the main thread, so only the waiting is
+        // done in the background
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Open MP3 files")
+            // file name matching can be case sensitive on Linux
+            .add_filter("MP3 files", &["mp3", "MP3"])
+            .set_parent(window)
+            .pick_files();
+
+        let (sender, receiver) = mpsc::channel();
+        self.file_picker = Some(receiver);
+
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let paths = pollster::block_on(dialog)
+                .map(|files| files.iter().map(|file| file.path().to_path_buf()).collect());
+
+            let _ = sender.send(paths);
+
+            ctx.request_repaint();
+        });
+    }
+
+    // add the chosen files once the file picker has closed
+    fn receive_picked_files(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.file_picker else {
+            return;
+        };
+
+        let paths = match receiver.try_recv() {
+            Ok(paths) => paths.unwrap_or_default(),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+
+        self.file_picker = None;
+
+        if paths.is_empty() {
+            self.message = "No files selected".to_string();
+        }
+
+        for path in paths {
+            self.add_file(ctx, path);
+        }
+    }
+}
+
+impl eframe::App for MyApp {
+    // some ways of quitting skip the close request in update, so wait here as well
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.pending_saves.close_and_wait();
+    }
+
+    fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
+        // ------------------------------------------
+        // Receive worker messages
+        // ------------------------------------------
+
+        while let Ok(message) = self.bpm_receiver.try_recv() {
+            match message {
+                BpmMessage::Started(track_id) => {
+                    if let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) {
+                        track.status = TrackStatus::Calculating;
+                    }
+                }
+
+                BpmMessage::Finished(track_id, result) => {
+                    if let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) {
+                        match result {
+                            Ok(analysis) => {
+                                // Preserve existing BPM if present
+                                if track.bpm.is_none() {
+                                    track.bpm = analysis.bpm;
+                                }
+
+                                // Preserve existing key if present
+                                if track.key.is_none() {
+                                    track.key = analysis.key;
+                                }
+
+                                // Determine whether both values are available
+                                track.status = if track.bpm.is_some() && track.key.is_some() {
+                                    TrackStatus::Completed
+                                } else {
+                                    TrackStatus::Failed
+                                };
+
+                                self.message = format!("Analysis finished: {}", track.file_name);
+                            }
+
+                            Err(error) => {
+                                track.status = TrackStatus::Failed;
+
+                                self.message =
+                                    format!("Analysis failed for {}: {}", track.file_name, error);
+                            }
+                        }
+                    }
+                }
+
+                BpmMessage::TagsSaved(track_id, result) => {
+                    if let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) {
+                        track.saving = false;
+
+                        match result {
+                            Ok(tags) => {
+                                track.edited_tags = tags.clone();
+                                track.saved_tags = tags;
+
+                                if let Some(new) = track.new_artwork.take()
+                                    && self.selected_track_id == Some(track_id)
+                                {
+                                    self.saved_artwork =
+                                        Some((track_id, SavedArtwork::Loaded(new.thumbnail)));
+                                }
+
+                                self.message = format!("Saved tags: {}", track.file_name);
+                            }
+
+                            // Keep the edits so the user can try again
+                            Err(error) => {
+                                self.message =
+                                    format!("Could not save {}: {}", track.file_name, error);
+                            }
+                        }
+                    }
+                }
+
+                BpmMessage::ArtworkLoaded(track_id, result) => {
+                    // Ignore the result if another track was selected or new artwork was saved
+                    if let Some((id, artwork @ SavedArtwork::Loading)) = &mut self.saved_artwork
+                        && *id == track_id
+                    {
+                        *artwork = match result {
+                            Ok(Some(image)) => SavedArtwork::Loaded(artwork_texture(ctx, image)),
+                            Ok(None) => SavedArtwork::Missing,
+                            Err(error) => SavedArtwork::Unreadable(error),
+                        };
+                    }
+                }
+
+                BpmMessage::ArtworkPrepared(track_id, result) => {
+                    if let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) {
+                        track.preparing_artwork = false;
+
+                        match result {
+                            Ok((jpeg, image)) => {
+                                track.new_artwork = Some(NewArtwork {
+                                    jpeg,
+                                    thumbnail: artwork_texture(ctx, image),
+                                });
+
+                                self.message =
+                                    format!("Press Save to store the artwork in {}", track.file_name);
+                            }
+
+                            Err(error) => {
+                                self.message = format!("Could not use that image: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.load_selected_artwork(ctx);
+
+        let keep_open_for_edits = self.keep_open_for_tag_edits(ctx);
+
+        // --------------------------------------------------
+        // Keep the window open until pending saves finish
+        // --------------------------------------------------
+
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+
+        // Closing pending saves can't be undone, so settle unsaved edits first
+        if !keep_open_for_edits && (close_requested || self.pending_saves.is_closing()) {
+            // Tracks that are still queued are skipped from here on
+            let pending = self.pending_saves.close();
+
+            if pending > 0 {
+                if close_requested {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+
+                self.message = format!("Closing after {} pending save(s)...", pending);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else if !close_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
+        // --------------------------------------------------
+        // 2. Handle dropped and picked files
+        // --------------------------------------------------
+
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+
+        let (images, music): (Vec<_>, Vec<_>) = dropped_files
+            .into_iter()
+            .filter_map(|file| file.path)
+            .partition(|path| artwork::is_image(path));
+
+        for path in music {
+            self.add_file(ctx, path);
+        }
+
+        // The windowing library doesn't say where a file was dropped, so an image counts as artwork
+        // for the selected track wherever it lands
+        if images.len() > 1 {
+            self.message = "Drop one image at a time".to_string();
+        } else if let Some(path) = images.into_iter().next() {
+            self.add_artwork(ctx, path);
+        }
+
+        self.receive_picked_files(ctx);
+
+        // --------------------------------------------------
+        // 3. Detect drag-and-drop hover
+        // --------------------------------------------------
+
+        let (hovering_image, hovering_file) = ctx.input(|i| {
+            let is_image = |file: &egui::HoveredFile| {
+                file.path.as_deref().is_some_and(artwork::is_image)
+            };
+            let files = &i.raw.hovered_files;
+
+            (files.iter().any(is_image), files.iter().any(|file| !is_image(file)))
+        });
+
+        // --------------------------------------------------
+        // 4. Define window appearance
+        // --------------------------------------------------
+
+        let frame = if hovering_file {
+            // Highlight window while dragging
+            egui::Frame::default()
+                .fill(egui::Color32::from_rgb(40, 60, 100))
+                .stroke(egui::Stroke::new(
+                    BORDER_WIDTH_LARGE,
+                    egui::Color32::LIGHT_BLUE,
+                ))
+        } else {
+            // Normal window appearance
+            egui::Frame::default()
+                .fill(egui::Color32::from_gray(30))
+                .stroke(egui::Stroke::new(
+                    BORDER_WIDTH_NORMAL,
+                    egui::Color32::DARK_GRAY,
+                ))
+        };
+
+        // --------------------------------------------------
+        // 5. Draw GUI
+        // --------------------------------------------------
+
+        self.show_tag_editor(ctx, hovering_image);
+
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(20.0);
+
+                // Status message
+                if hovering_file {
+                    ui.label("Release MP3 Files");
+                } else if hovering_image && self.selected_track_id.is_some() {
+                    ui.label("Release to replace the artwork");
+                } else {
+                    ui.label(&self.message);
+                }
+
+                ui.add_space(10.0);
+
+                // Only one file picker can be open at a time
+                let open_button = ui.add_enabled(
+                    self.file_picker.is_none(),
+                    egui::Button::new("Open files..."),
+                );
+
+                if open_button.clicked() {
+                    self.open_file_picker(ctx, window);
+                }
+
+                ui.add_space(10.0);
+
+                ui.separator();
+
+                ui.add_space(10.0);
+            });
+
+            // --------------------------------------------------
+            // 6. Results table
+            // --------------------------------------------------
+
+            // The header stays in place and only the visible rows are drawn
+            if !self.tracks.is_empty() {
+                // Keep the scroll bar visible instead of only showing it on hover
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+
+                // Clicking anywhere on a row selects it, so labels must not catch the click
+                ui.style_mut().interaction.selectable_labels = false;
+
+                // Line the text up with the tag editor below, which has no border
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(
+                        CONTENT_PADDING - ROW_PADDING - BORDER_WIDTH_NORMAL as i8,
+                        0,
+                    ))
+                    .show(ui, |ui| {
+                        TableBuilder::new(ui)
+                            .sense(egui::Sense::click())
+                            .id_salt("bpm_results")
+                            .striped(true)
+                            .auto_shrink(false)
+                            .min_scrolled_height(0.0)
+                            .max_scroll_height(f32::INFINITY)
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(Column::remainder().at_least(100.0).clip(true))
+                            .column(Column::remainder().at_least(60.0).clip(true))
+                            .column(Column::remainder().at_least(60.0).clip(true))
+                            .column(Column::exact(60.0 * FONT_SCALE))
+                            .column(Column::exact(80.0 * FONT_SCALE))
+                            .column(Column::exact(110.0 * FONT_SCALE))
+                            .header(TABLE_ROW_HEIGHT, |mut header| {
+                                for (index, title) in
+                                    ["Filename", "Title", "Artist", "BPM", "Key", "Status"]
+                                        .into_iter()
+                                        .enumerate()
+                                {
+                                    header.col(|ui| {
+                                        if index == 0 {
+                                            ui.add_space(ROW_PADDING.into());
+                                        }
+
+                                        ui.strong(title);
+                                    });
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(TABLE_ROW_HEIGHT, self.tracks.len(), |mut row| {
+                                    let track = &self.tracks[row.index()];
+
+                                    row.set_selected(self.selected_track_id == Some(track.id));
+
+                                    row.col(|ui| {
+                                        ui.add_space(ROW_PADDING.into());
+
+                                        // Long names are shortened. hover shows the full name
+                                        // a star marks files with unsaved edits
+                                        let name = if track.has_unsaved_edits() {
+                                            format!("* {}", track.file_name)
+                                        } else {
+                                            track.file_name.clone()
+                                        };
+
+                                        ui.add(egui::Label::new(name).truncate());
+                                    });
+
+                                    for field in [Field::Title, Field::Artist] {
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(track.saved_tags.get(field))
+                                                    .truncate(),
+                                            );
+                                        });
+                                    }
+
+                                    row.col(|ui| {
+                                        ui.label(match track.bpm {
+                                            Some(bpm) => format!("{:.0}", round_bpm(bpm)),
+                                            None => "-".to_string(),
+                                        });
+                                    });
+
+                                    row.col(|ui| {
+                                        ui.label(track.key.as_deref().unwrap_or("-"));
+                                    });
+
+                                    row.col(|ui| match track.status {
+                                        TrackStatus::Queued => {
+                                            ui.label("Queued");
+                                        }
+
+                                        TrackStatus::Calculating => {
+                                            ui.spinner();
+                                            ui.label("Calculating...");
+                                        }
+
+                                        TrackStatus::Completed => {
+                                            ui.colored_label(
+                                                egui::Color32::LIGHT_GREEN,
+                                                "Complete",
+                                            );
+                                        }
+
+                                        TrackStatus::Failed => {
+                                            ui.colored_label(egui::Color32::LIGHT_RED, "Failed");
+                                        }
+                                    });
+
+                                    if row.response().clicked() {
+                                        self.selected_track_id = Some(track.id);
+                                    }
+                                });
+                            });
+                    });
+            }
+
+            // --------------------------------------------------
+            // 7. Empty list message
+            // --------------------------------------------------
+
+            if self.tracks.is_empty() {
+                ui.add_space(100.0);
+
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("♫")
+                            .size(80.0)
+                            .color(egui::Color32::from_rgb(0, 212, 255)),
+                    );
+
+                    ui.add_space(15.0);
+
+                    ui.heading("Drop MP3 Files Here");
+
+                    ui.add_space(10.0);
+
+                    ui.label("Drag one or more MP3 files onto this window, or use Open files");
+                });
+            }
+        });
+    }
+}
+
+// draws the artwork, or `note` when there is none to show
+fn show_artwork(
+    ui: &mut egui::Ui,
+    thumbnail: Option<&egui::TextureHandle>,
+    note: &str,
+    highlight: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(ARTWORK_SIZE), egui::Sense::hover());
+
+    ui.painter()
+        .rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+
+    if let Some(thumbnail) = thumbnail {
+        // Artwork already in a file may not be square
+        let size = thumbnail.size_vec2();
+        let size = size * (ARTWORK_SIZE / size.max_elem());
+
+        egui::Image::new(thumbnail).paint_at(ui, egui::Rect::from_center_size(rect.center(), size));
+    } else {
+        // A separate ui, so that the note doesn't move the tag fields
+        ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink(8.0))
+                .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+        )
+        .add(egui::Label::new(note).wrap());
+    }
+
+    if highlight {
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            egui::Stroke::new(3.0_f32, egui::Color32::LIGHT_BLUE),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    response
+}
+
+impl MyApp {
+    // tag and artwork editor for the selected track. nothing is written until Save is pressed
+    fn show_tag_editor(&mut self, ctx: &egui::Context, hovering_image: bool) {
+        let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|track| Some(track.id) == self.selected_track_id)
+        else {
+            return;
+        };
+
+        let frame = egui::Frame::side_top_panel(&ctx.style())
+            .inner_margin(egui::Margin::symmetric(CONTENT_PADDING, 6));
+
+        egui::TopBottomPanel::bottom("tag_editor").frame(frame).show(ctx, |ui| {
+            ui.add_space(5.0);
+            ui.strong(format!("Edit tags: {}", track.file_name));
+            ui.add_space(5.0);
+
+            if let Some(error) = &track.tag_error {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    format!("The tags in this file could not be read, so they can't be edited: {error}"),
+                );
+                ui.add_space(5.0);
+                return;
+            }
+
+            // Unsaved artwork is shown in place of the artwork in the file
+            let (thumbnail, note) = match (&track.new_artwork, &self.saved_artwork) {
+                _ if track.preparing_artwork => (None, "Resizing..."),
+                (Some(new), _) => (Some(&new.thumbnail), ""),
+                (None, Some((id, saved))) if *id == track.id => match saved {
+                    SavedArtwork::Loading => (None, "Loading..."),
+                    SavedArtwork::Missing => (None, "No artwork. Drop an image here"),
+                    SavedArtwork::Unreadable(_) => (None, "This artwork can't be shown"),
+                    SavedArtwork::Loaded(thumbnail) => (Some(thumbnail), ""),
+                },
+                // The selection changed in this frame
+                _ => (None, "Loading..."),
+            };
+
+            ui.horizontal_top(|ui| {
+                let artwork = show_artwork(ui, thumbnail, note, hovering_image);
+
+                match &self.saved_artwork {
+                    Some((_, SavedArtwork::Unreadable(error))) if thumbnail.is_none() => {
+                        artwork.on_hover_text(error)
+                    }
+                    _ => artwork.on_hover_text("Drop an image here to replace the artwork"),
+                };
+
+                ui.add_space(8.0);
+
+                ui.vertical(|ui| {
+                    // Two fields per row
+                    let field_width = ((ui.available_width() - 230.0 * FONT_SCALE) / 2.0).max(80.0);
+
+                    ui.add_enabled_ui(!track.saving, |ui| {
+                        egui::Grid::new(("tag_fields", track.id))
+                            .spacing([10.0, TAG_ROW_SPACING])
+                            .show(ui, |ui| {
+                                for (index, field) in Field::ALL.into_iter().enumerate() {
+                                    let label = ui.label(field.label());
+                                    let value = track.edited_tags.get_mut(field);
+
+                                    let editor = if field == Field::Comment {
+                                        egui::TextEdit::multiline(value).desired_rows(1)
+                                    } else {
+                                        egui::TextEdit::singleline(value)
+                                    };
+
+                                    // A grid cell ignores the editor's own width, so set the size here
+                                    ui.add_sized([field_width, TEXT_BOX_HEIGHT], editor)
+                                        .labelled_by(label.id);
+
+                                    if index % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+
+            ui.add_space(5.0);
+
+            let unsaved = track.has_unsaved_edits();
+            let validation = track.edited_tags.validate(&track.saved_tags);
+
+            let busy = track.saving || track.preparing_artwork;
+
+            ui.horizontal(|ui| {
+                // Both buttons stay highlighted when there is nothing to save or undo, so check
+                // that here instead of disabling them
+                let can_save = unsaved && validation.is_ok() && !busy;
+
+                let save_clicked = ui
+                    .add_enabled(!busy, egui::Button::new("Save"))
+                    .clicked();
+
+                if save_clicked && !unsaved {
+                    self.message = "No edits to save".to_string();
+                }
+
+                if save_clicked
+                    && can_save
+                    // None means the window is already closing
+                    && let Some(save_guard) = self.pending_saves.begin()
+                {
+                    track.saving = true;
+
+                    let track_id = track.id;
+                    let path = track.path.clone();
+                    let saved = track.saved_tags.clone();
+                    let edited = track.edited_tags.clone();
+                    let new_artwork = track.new_artwork.as_ref().map(|new| new.jpeg.clone());
+                    let sender = self.bpm_sender.clone();
+                    let ctx = ctx.clone();
+
+                    // Not the BPM pool, because the save would wait behind queued analysis
+                    std::thread::spawn(move || {
+                        let result = save_tags(&path, &saved, &edited, new_artwork.as_deref())
+                            .map_err(|error| error.to_string());
+
+                        let _ = sender.send(BpmMessage::TagsSaved(track_id, result));
+
+                        // Let the window close, then wake the GUI so that it notices
+                        drop(save_guard);
+
+                        ctx.request_repaint();
+                    });
+                }
+
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Undo edits"))
+                    .clicked()
+                {
+                    if unsaved {
+                        track.edited_tags = track.saved_tags.clone();
+                        track.new_artwork = None;
+                    } else {
+                        self.message = "No edits to undo".to_string();
+                    }
+                }
+
+                if track.saving {
+                    ui.spinner();
+                    ui.label("Saving...");
+                } else if let Err(problem) = validation {
+                    ui.colored_label(egui::Color32::LIGHT_RED, problem);
+                } else if unsaved {
+                    ui.label("Not saved yet");
+                }
+            });
+
+            ui.add_space(5.0);
+        });
+    }
+
+    // closing the window would silently lose edits, so ask first. returns true while the window
+    // must stay open
+    fn keep_open_for_tag_edits(&mut self, ctx: &egui::Context) -> bool {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let saving = self.tracks.iter().any(|track| track.saving);
+
+        // Wait for the result, because a failed save leaves unsaved edits to ask about
+        if saving && (close_requested || self.close_after_save) {
+            if close_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+
+            self.close_after_save = true;
+
+            return true;
+        }
+
+        if self.close_after_save {
+            self.close_after_save = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        let unsaved = self
+            .tracks
+            .iter()
+            .filter(|track| track.has_unsaved_edits())
+            .count();
+
+        if close_requested && unsaved > 0 && !self.discard_edits {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+
+        if !self.confirm_close {
+            return false;
+        }
+
+        egui::Modal::new(egui::Id::new("confirm_close")).show(ctx, |ui| {
+            ui.heading("Close without saving?");
+            ui.add_space(5.0);
+            ui.label(format!("Files with unsaved tag edits: {unsaved}"));
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                if ui.button("Keep editing").clicked() {
+                    self.confirm_close = false;
+                }
+
+                if ui.button("Discard edits and close").clicked() {
+                    self.confirm_close = false;
+                    self.discard_edits = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+
+        self.confirm_close
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use id3::Version;
+
+    // (long form, standard form) for every key the analyser can report
+    const KEYS: [(&str, &str); 24] = [
+        ("C major", "C"),
+        ("C minor", "Cm"),
+        ("C# major", "C#"),
+        ("C# minor", "C#m"),
+        ("D major", "D"),
+        ("D minor", "Dm"),
+        ("Eb major", "Eb"),
+        ("Eb minor", "Ebm"),
+        ("E major", "E"),
+        ("E minor", "Em"),
+        ("F major", "F"),
+        ("F minor", "Fm"),
+        ("F# major", "F#"),
+        ("F# minor", "F#m"),
+        ("G major", "G"),
+        ("G minor", "Gm"),
+        ("Ab major", "Ab"),
+        ("Ab minor", "Abm"),
+        ("A major", "A"),
+        ("A minor", "Am"),
+        ("Bb major", "Bb"),
+        ("Bb minor", "Bbm"),
+        ("B major", "B"),
+        ("B minor", "Bm"),
+    ];
+
+    // a file of its own for each test, removed when the test ends
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "bpm-analyser-{}-{}.mp3",
+                std::process::id(),
+                name
+            ));
+            std::fs::write(&path, [0u8; 256]).unwrap();
+            Self(path)
+        }
+
+        fn set_key(&self, key: &str) {
+            let mut tag = Tag::new();
+            tag.set_text("TKEY", key);
+            tag.write_to_path(&self.0, Version::Id3v23).unwrap();
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn every_key_uses_the_standard_form() {
+        for (code, (long, standard)) in KEYS.iter().enumerate() {
+            let key = Key::from_code(code as u8).unwrap();
+
+            assert_eq!(key.to_string(), *long);
+            assert_eq!(key_tag_text(key), *standard);
+            assert!(key_tag_text(key).len() <= 3);
+        }
+    }
+
+    #[test]
+    fn alternative_sharp_and_flat_names_use_the_standard_form() {
+        for (name, standard) in [
+            ("Db major", "C#"),
+            ("Db minor", "C#m"),
+            ("D# major", "Eb"),
+            ("D# minor", "Ebm"),
+            ("Gb major", "F#"),
+            ("Gb minor", "F#m"),
+            ("G# major", "Ab"),
+            ("G# minor", "Abm"),
+            ("A# major", "Bb"),
+            ("A# minor", "Bbm"),
+        ] {
+            assert_eq!(key_tag_text(name.parse().unwrap()), standard);
+        }
+    }
+
+    #[test]
+    fn every_key_survives_a_write_and_read() {
+        let file = TempFile::new("round-trip");
+
+        for code in 0..24 {
+            std::fs::write(&file.0, [0u8; 256]).unwrap();
+            let text = key_tag_text(Key::from_code(code).unwrap());
+
+            update_audio_tags(&file.0, None, Some(&text)).unwrap();
+
+            assert_eq!(read_audio_tags(&file.0).1, Some(text));
+        }
+    }
+
+    // files tagged by earlier versions hold "A minor". they count as having a key and are left alone
+    #[test]
+    fn existing_long_form_keys_are_recognised_and_kept() {
+        let file = TempFile::new("existing");
+
+        for (long, _) in KEYS {
+            file.set_key(long);
+
+            assert_eq!(read_audio_tags(&file.0).1.as_deref(), Some(long));
+
+            update_audio_tags(&file.0, Some(120.0), Some("G")).unwrap();
+
+            assert_eq!(read_audio_tags(&file.0).1.as_deref(), Some(long));
+        }
+    }
+
+    fn stored_bpm(file: &TempFile) -> Option<String> {
+        Tag::read_from_path(&file.0)
+            .unwrap()
+            .text_for_frame_id("TBPM")
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn new_bpm_is_saved_as_a_whole_number() {
+        let file = TempFile::new("rounded-bpm");
+
+        for (bpm, stored) in [(120.18, "120"), (120.5, "121"), (127.96, "128")] {
+            std::fs::write(&file.0, [0u8; 256]).unwrap();
+
+            update_audio_tags(&file.0, Some(bpm), None).unwrap();
+
+            assert_eq!(stored_bpm(&file).as_deref(), Some(stored));
+        }
+    }
+
+    // a BPM that is already in the file is never rewritten, even when the key is added
+    #[test]
+    fn existing_decimal_bpm_is_kept() {
+        let file = TempFile::new("decimal-bpm");
+        let mut tag = Tag::new();
+        tag.set_text("TBPM", "120.18");
+        tag.write_to_path(&file.0, Version::Id3v23).unwrap();
+
+        update_audio_tags(&file.0, Some(99.0), Some("Am")).unwrap();
+
+        assert_eq!(stored_bpm(&file).as_deref(), Some("120.18"));
+        assert_eq!(read_audio_tags(&file.0).1.as_deref(), Some("Am"));
+    }
+}
