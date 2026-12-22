@@ -1,0 +1,107 @@
+# BPM Analyser
+
+A desktop app that finds the tempo (BPM) and musical key of your MP3s and saves them in the files' tags. You can also edit the other tags and replace the cover art. It is written in Rust with [egui](https://github.com/emilk/egui).
+
+![BPM Analyser showing a list of MP3s with their BPM and key, and the tag editor with cover art below](docs/screenshot.png)
+
+## Features
+
+- Works out BPM and key for up to four MP3s at once.
+- Fills in only what is missing. It never replaces a BPM or key that is already in the file.
+- Edits title, artist, album, album artist, year, genre, track number, disc number and comment.
+- Shows the cover art, and replaces it with an image you drop on the window.
+- Saves through a checked copy, so an interrupted save leaves the original MP3 intact.
+
+**BPM and key are saved automatically.** If either is missing, the app writes it to the MP3 as soon as the analysis finishes. Other edits are written only when you select **Save**.
+
+## Build and run
+
+You need [Rust](https://www.rust-lang.org/tools/install) 1.92 or later.
+
+On Windows, Rust also needs the Visual Studio C++ Build Tools. On macOS, it needs the Xcode command line tools: `xcode-select --install`.
+
+On Debian or Ubuntu, install these packages first:
+
+```sh
+sudo apt install build-essential pkg-config libxkbcommon-x11-0 zenity
+```
+
+`zenity` provides the file dialog on systems that don't already have one.
+
+Then run this in the folder that holds `Cargo.toml`:
+
+```sh
+cargo run --release
+```
+
+The finished program is `target/release/bpm-analyser`, or `target\release\bpm-analyser.exe` on Windows.
+
+| System | Status |
+|---|---|
+| Linux | Builds and runs, tested on Ubuntu |
+| Windows | The code compiles, but running it is not confirmed |
+| macOS | The code compiles, but nobody has run it yet |
+
+## Use
+
+1. Select **Open files...** and choose your MP3s, or drop them onto the window.
+2. Wait for the status of each file to change to **Complete**. Files that already have a BPM and key are complete at once.
+3. Select a file in the list to edit its tags.
+4. To change the cover art, drop an image anywhere on the window. It applies to the selected file.
+5. Select **Save**, or **Undo edits** to go back to what is in the file.
+
+A star beside a file name marks edits that are not saved yet. The app asks before it closes with unsaved edits.
+
+**Failed** means that the analysis or its save did not work, or that no BPM or no key was found. A message at the top of the window gives the reason if there was an error.
+
+## What it writes
+
+| Item | How it is stored |
+|---|---|
+| BPM | A whole number, such as `120` |
+| Key | The short form, such as `C`, `Am` or `F#m` |
+| Cover art | An 800 x 800 JPEG at quality 85 |
+
+- Existing BPMs with decimals, such as `120.18`, are shown rounded but stay unchanged in the file.
+- Existing keys in a long form, such as `A minor`, also stay unchanged.
+- Cover images that aren't square are cropped around the centre. Smaller images are enlarged.
+- Cover images can be JPEG, PNG, WebP, GIF, BMP or TIFF.
+- Files keep the tag version they already have. Files without an ID3v2 tag get ID3v2.3, which older players can read.
+
+## How saving protects your files
+
+The app never edits an MP3 in place. It writes a temporary copy in the same folder, checks the copy, then swaps it in for the original.
+
+It copies the tags you didn't change byte for byte, including data from Serato, Traktor and Mixed In Key. If it can't read a tag safely, it reports an error and leaves the file alone.
+
+The tests use generated MP3s with imitation DJ data, not files from real DJ software. Keep a backup of your music before you use the app on a whole collection.
+
+## Known limits
+
+- Only MP3 files can be opened.
+- BPM and key can't be edited by hand or calculated again once they are in the file.
+- Files can't be removed from the list without restarting the app.
+- iPhone HEIC photos and AVIF images can't be used as cover art.
+- Dropping files onto the window doesn't work on Linux under Wayland. Use **Open files...** for MP3s. Cover art can't be changed there, because it has no button.
+- Adding many files at once can freeze the window briefly while they are checked.
+
+## Code
+
+| File | Purpose |
+|---|---|
+| `src/main.rs` | The window, the file list, and the BPM and key analysis |
+| `src/text_tags.rs` | Reads, checks and changes the text tags |
+| `src/artwork.rs` | Prepares and replaces the cover art |
+| `src/safe_save.rs` | Saves tags without risking the MP3 |
+| `src/safe_save_tests.rs` | Tests for saving |
+| `assets/bpm-analyser.png` | The window icon, which the build needs |
+
+The analysis itself comes from the [bpm-key](https://crates.io/crates/bpm-key) library.
+
+Run the tests with:
+
+```sh
+cargo test
+```
+
+The tests cover tags, cover art, saving and key names. They don't cover the window or the accuracy of the BPM and key.
