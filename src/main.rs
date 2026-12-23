@@ -1,22 +1,22 @@
 /// calculates BPM and key for mp3 files dropped onto the window or chosen with the Open files button. it will only calculate the the tags
-/// are missing values. BPM and key save automatically. Text and artwork can be edited and saved for the selected track.
+/// are missing values
 ///
 /// we avoid unecessarily converting ID3v2.3 tags to v2.4. we preserve exisitng metadata whereever the library supports it.
 /// new tags are created with ID3v2.3 tags for legacy compatability. we don't update when a BPM and TKEY tag both exist.
-/// 
-/// this code draws the window, holds the track list and starts background work. it uses a thread pool allowing 
-/// concurrent BPM calculations. 
-/// 
-/// the cover art is shown beside the text tags. an image dropped onto the window becomes the new
-/// art of the selected file, and is also only written by Save.
 ///
-/// title, artist, album and other text tags can be edited. these edits are only written when the user
-/// presses Save.
+/// TODO: Test with copies of MP3s containing artwork and
+/// specialist DJ metadata to see what gets lost.
 ///
 /// TODO: VecDeque for log - prevent unlimited memory growth
 /// TODO: HashSet<PathBuf> - Efficient duplication detection.
 ///
-
+/// uses a thread pool allowing concurrent BPM calculations
+///
+/// title, artist, album and other text tags can be edited. these edits are only written when the user
+/// presses Save.
+///
+/// the cover art is shown beside the text tags. an image dropped onto the window becomes the new
+/// art of the selected file, and is also only written by Save.
 mod artwork;
 mod safe_save;
 mod text_tags;
@@ -70,6 +70,16 @@ const MIN_WINDOW_WIDTH: f32 = 570.0 * FONT_SCALE;
 
 // space around the text in every button
 const BUTTON_PADDING: egui::Vec2 = egui::vec2(16.0, 8.0);
+
+// the window is always dark. these are used instead of the system's light or dark colours, so that
+// the text stays readable whichever one macOS or Windows is set to
+const BACKGROUND_COLOUR: egui::Color32 = egui::Color32::from_gray(30);
+const DROP_BACKGROUND_COLOUR: egui::Color32 = egui::Color32::from_rgb(40, 60, 100);
+const SELECTED_ROW_COLOUR: egui::Color32 = egui::Color32::from_rgb(0, 92, 128);
+const TEXT_COLOUR: egui::Color32 = egui::Color32::from_gray(225);
+const STRONG_TEXT_COLOUR: egui::Color32 = egui::Color32::WHITE;
+const COMPLETE_COLOUR: egui::Color32 = egui::Color32::LIGHT_GREEN;
+const ERROR_COLOUR: egui::Color32 = egui::Color32::LIGHT_RED;
 
 // processing status for background threads
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -189,14 +199,30 @@ fn main() -> Result<(), eframe::Error> {
     )
 }
 
-// set the text size and button padding for the whole window
+// set the colours, text size and button padding for the whole window
 fn apply_style(ctx: &egui::Context) {
+    // By default egui follows the system, which puts dark text on our dark background in light mode
+    ctx.set_theme(egui::Theme::Dark);
+
     ctx.all_styles_mut(|style| {
         for font in style.text_styles.values_mut() {
             font.size *= FONT_SCALE;
         }
 
         style.spacing.button_padding = BUTTON_PADDING;
+
+        let visuals = &mut style.visuals;
+
+        visuals.panel_fill = BACKGROUND_COLOUR;
+        visuals.selection.bg_fill = SELECTED_ROW_COLOUR;
+        // The table uses this for the text in the selected row
+        visuals.selection.stroke.color = STRONG_TEXT_COLOUR;
+
+        // Labels and headings, then buttons and text boxes
+        visuals.widgets.noninteractive.fg_stroke.color = TEXT_COLOUR;
+        visuals.widgets.inactive.fg_stroke.color = TEXT_COLOUR;
+        // Column titles use the active colour
+        visuals.widgets.active.fg_stroke.color = STRONG_TEXT_COLOUR;
     });
 }
 
@@ -833,7 +859,7 @@ impl eframe::App for MyApp {
         let frame = if hovering_file {
             // Highlight window while dragging
             egui::Frame::default()
-                .fill(egui::Color32::from_rgb(40, 60, 100))
+                .fill(DROP_BACKGROUND_COLOUR)
                 .stroke(egui::Stroke::new(
                     BORDER_WIDTH_LARGE,
                     egui::Color32::LIGHT_BLUE,
@@ -841,7 +867,7 @@ impl eframe::App for MyApp {
         } else {
             // Normal window appearance
             egui::Frame::default()
-                .fill(egui::Color32::from_gray(30))
+                .fill(BACKGROUND_COLOUR)
                 .stroke(egui::Stroke::new(
                     BORDER_WIDTH_NORMAL,
                     egui::Color32::DARK_GRAY,
@@ -938,7 +964,14 @@ impl eframe::App for MyApp {
                                 body.rows(TABLE_ROW_HEIGHT, self.tracks.len(), |mut row| {
                                     let track = &self.tracks[row.index()];
 
-                                    row.set_selected(self.selected_track_id == Some(track.id));
+                                    let selected = self.selected_track_id == Some(track.id);
+                                    row.set_selected(selected);
+
+                                    // Green and red are hard to read on the highlight, so the
+                                    // selected row shows its status in white
+                                    let status_colour = |colour| {
+                                        if selected { STRONG_TEXT_COLOUR } else { colour }
+                                    };
 
                                     row.col(|ui| {
                                         ui.add_space(ROW_PADDING.into());
@@ -986,13 +1019,13 @@ impl eframe::App for MyApp {
 
                                         TrackStatus::Completed => {
                                             ui.colored_label(
-                                                egui::Color32::LIGHT_GREEN,
+                                                status_colour(COMPLETE_COLOUR),
                                                 "Complete",
                                             );
                                         }
 
                                         TrackStatus::Failed => {
-                                            ui.colored_label(egui::Color32::LIGHT_RED, "Failed");
+                                            ui.colored_label(status_colour(ERROR_COLOUR), "Failed");
                                         }
                                     });
 
@@ -1093,7 +1126,7 @@ impl MyApp {
 
             if let Some(error) = &track.tag_error {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    ERROR_COLOUR,
                     format!("The tags in this file could not be read, so they can't be edited: {error}"),
                 );
                 ui.add_space(5.0);
@@ -1222,7 +1255,7 @@ impl MyApp {
                     ui.spinner();
                     ui.label("Saving...");
                 } else if let Err(problem) = validation {
-                    ui.colored_label(egui::Color32::LIGHT_RED, problem);
+                    ui.colored_label(ERROR_COLOUR, problem);
                 } else if unsaved {
                     ui.label("Not saved yet");
                 }
@@ -1289,6 +1322,59 @@ impl MyApp {
         });
 
         self.confirm_close
+    }
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::*;
+
+    // contrast ratio as defined by WCAG 2, from 1 (invisible) to 21 (black on white)
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let luminance = |colour| {
+            let linear = egui::Rgba::from(colour);
+            0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+        };
+        let (a, b) = (luminance(a), luminance(b));
+
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    // the colours must hold up whether the system is set to light or dark
+    #[test]
+    fn text_is_readable_in_light_and_dark_mode() {
+        for system_theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            apply_style(&ctx);
+
+            let input = egui::RawInput {
+                system_theme: Some(system_theme),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |_| {});
+
+            let visuals = ctx.style().visuals.clone();
+            let button = visuals.widgets.inactive.weak_bg_fill;
+            let selected = visuals.selection.bg_fill;
+
+            for (name, text, background) in [
+                ("message", visuals.text_color(), BACKGROUND_COLOUR),
+                ("message during a drop", visuals.text_color(), DROP_BACKGROUND_COLOUR),
+                ("column title", visuals.strong_text_color(), BACKGROUND_COLOUR),
+                ("tag editor", visuals.text_color(), visuals.panel_fill),
+                ("text box", visuals.widgets.inactive.text_color(), visuals.extreme_bg_color),
+                ("button", visuals.widgets.inactive.text_color(), button),
+                ("selected row", visuals.selection.stroke.color, selected),
+                ("complete", COMPLETE_COLOUR, BACKGROUND_COLOUR),
+                ("error", ERROR_COLOUR, BACKGROUND_COLOUR),
+            ] {
+                let ratio = contrast(text, background);
+                println!("{system_theme:?} {name}: {ratio:.1}");
+
+                // 4.5 is the WCAG AA minimum for normal text
+                assert!(ratio >= 4.5, "{name} in {system_theme:?}: {ratio:.1}");
+            }
+        }
     }
 }
 

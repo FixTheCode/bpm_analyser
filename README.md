@@ -36,11 +36,25 @@ cargo run --release
 
 The finished program is `target/release/bpm-analyser`, or `target\release\bpm-analyser.exe` on Windows.
 
+### Make a Mac app
+
+`cargo run` starts the app from Terminal. To make an app that you can open from Finder, run this on a Mac:
+
+```sh
+bash build-mac.sh
+```
+
+It creates `target/release/BPM Analyser.app`, which you can drag into Applications. After a code change, run the script again and replace that copy.
+
+The app is not approved by Apple, so macOS warns about it or blocks it if you send it to someone else.
+
+### Supported systems
+
 | System | Status |
 |---|---|
 | Linux | Builds and runs, tested on Ubuntu |
 | Windows | The code compiles, but running it is not confirmed |
-| macOS | The code compiles, but nobody has run it yet |
+| macOS | Builds and runs. The Mac app made by `build-mac.sh` is not confirmed |
 
 ## Use
 
@@ -95,6 +109,8 @@ The tests use generated MP3s with imitation DJ data, not files from real DJ soft
 | `src/safe_save.rs` | Saves tags without risking the MP3 |
 | `src/safe_save_tests.rs` | Tests for saving |
 | `assets/bpm-analyser.png` | The window icon, which the build needs |
+| `assets/bpm-analyser.icns` | The icon of the Mac app |
+| `build-mac.sh` | Builds the Mac app |
 
 The analysis itself comes from the [bpm-key](https://crates.io/crates/bpm-key) library.
 
