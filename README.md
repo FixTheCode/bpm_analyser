@@ -10,6 +10,7 @@ A desktop app that finds the tempo (BPM) and musical key of your MP3s and saves 
 - Fills in only what is missing. It never replaces a BPM or key that is already in the file.
 - Edits title, artist, album, album artist, year, genre, track number, disc number and comment.
 - Shows the cover art, and replaces it with an image you drop on the window.
+- Empties the list with one button, without touching the MP3s.
 - Saves through a checked copy, so an interrupted save leaves the original MP3 intact.
 
 **BPM and key are saved automatically.** If either is missing, the app writes it to the MP3 as soon as the analysis finishes. Other edits are written only when you select **Save**.
@@ -63,6 +64,7 @@ The app is not approved by Apple, so macOS warns about it or blocks it if you se
 3. Select a file in the list to edit its tags.
 4. To change the cover art, drop an image anywhere on the window. It applies to the selected file.
 5. Select **Save**, or **Undo edits** to go back to what is in the file.
+6. Select **Clear** to empty the window and start again. Your MP3s are not deleted. Files that are still being analysed are left without the missing BPM or key, and the app asks first if you have unsaved edits.
 
 A star beside a file name marks edits that are not saved yet. The app asks before it closes with unsaved edits.
 
@@ -94,7 +96,7 @@ The tests use generated MP3s with imitation DJ data, not files from real DJ soft
 
 - Only MP3 files can be opened.
 - BPM and key can't be edited by hand or calculated again once they are in the file.
-- Files can't be removed from the list without restarting the app.
+- Single files can't be removed from the list. **Clear** removes all of them.
 - iPhone HEIC photos and AVIF images can't be used as cover art.
 - Dropping files onto the window doesn't work on Linux under Wayland. Use **Open files...** for MP3s. Cover art can't be changed there, because it has no button.
 - Adding many files at once can freeze the window briefly while they are checked.

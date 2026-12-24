@@ -36,11 +36,15 @@ use symphonia::core::probe::Hint;
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 const APP_NAME: &str = "BPM Analyser";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// shown above the buttons when the list is empty
+const START_MESSAGE: &str = "Open MP3 files or drop them onto the window";
 
 const MAX_BPM_THREADS: usize = 4;
 
@@ -70,6 +74,10 @@ const MIN_WINDOW_WIDTH: f32 = 570.0 * FONT_SCALE;
 
 // space around the text in every button
 const BUTTON_PADDING: egui::Vec2 = egui::vec2(16.0, 8.0);
+
+// Open files and Clear are the same size, so that the pair can be centred
+const TOP_BUTTON_SIZE: egui::Vec2 = egui::vec2(110.0 * FONT_SCALE, 30.0 * FONT_SCALE);
+const TOP_BUTTON_SPACING: f32 = 8.0;
 
 // the window is always dark. these are used instead of the system's light or dark colours, so that
 // the text stays readable whichever one macOS or Windows is set to
@@ -164,10 +172,16 @@ struct MyApp {
     // Thread pool for concurrent BPM calculations
     bpm_pool: ThreadPool,
 
+    // set by Clear to stop the analysis of the files it removed. each new list gets a new flag
+    analysis_cancelled: Arc<AtomicBool>,
+
     // track shown in the tag editor
     selected_track_id: Option<usize>,
     // only the selected track's artwork is kept in memory, together with its track id
     saved_artwork: Option<(usize, SavedArtwork)>,
+
+    // clearing the list with unsaved edits asks first
+    confirm_clear: bool,
 
     // closing the window with unsaved edits asks first
     confirm_close: bool,
@@ -416,15 +430,17 @@ impl Default for MyApp {
         Self {
             tracks: Vec::new(),
 
-            message: "Open MP3 files or drop them onto the window".to_string(),
+            message: START_MESSAGE.to_string(),
 
             bpm_sender: sender,
             bpm_receiver: receiver,
             file_picker: None,
             next_track_id: 0,
             bpm_pool,
+            analysis_cancelled: Arc::default(),
             selected_track_id: None,
             saved_artwork: None,
+            confirm_clear: false,
             confirm_close: false,
             close_after_save: false,
             discard_edits: false,
@@ -512,8 +528,14 @@ impl MyApp {
             let sender = self.bpm_sender.clone();
             let ctx = ctx.clone();
             let pending_saves = Arc::clone(&self.pending_saves);
+            let cancelled = Arc::clone(&self.analysis_cancelled);
 
             self.bpm_pool.spawn(move || {
+                // The file was cleared from the list while it was queued
+                if cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+
                 // Don't start new work once the window is closing
                 let Some(save_guard) = pending_saves.begin() else {
                     return;
@@ -528,6 +550,11 @@ impl MyApp {
                 let result = analyse_audio(&path)
                     .map_err(|error| error.to_string())
                     .and_then(|analysis| {
+                        // Don't write to a file that was cleared during its analysis
+                        if cancelled.load(Ordering::SeqCst) {
+                            return Err("Cleared from the list".to_string());
+                        }
+
                         update_audio_tags(&path, analysis.bpm, analysis.key.as_deref())
                             .map_err(|error| error.to_string())?;
 
@@ -543,6 +570,41 @@ impl MyApp {
                 ctx.request_repaint();
             });
         }
+    }
+
+    // go back to an empty window. the mp3 files stay where they are, and results that are still on
+    // their way are ignored because their track is gone
+    fn clear(&mut self) {
+        // Analysis that hasn't written its result yet must not write it later
+        self.analysis_cancelled.store(true, Ordering::SeqCst);
+        self.analysis_cancelled = Arc::default();
+
+        self.tracks.clear();
+        self.selected_track_id = None;
+        self.saved_artwork = None;
+        self.confirm_clear = false;
+        self.message = START_MESSAGE.to_string();
+    }
+
+    // clear the list, but ask first if that would lose edits
+    fn request_clear(&mut self) {
+        if self.unsaved_track_count() > 0 {
+            self.confirm_clear = true;
+        } else {
+            self.clear();
+        }
+    }
+
+    // a failed save would have nowhere to show its error or keep its edits
+    fn can_clear(&self) -> bool {
+        !self.tracks.iter().any(|track| track.saving)
+    }
+
+    fn unsaved_track_count(&self) -> usize {
+        self.tracks
+            .iter()
+            .filter(|track| track.has_unsaved_edits())
+            .count()
     }
 
     // use a dropped image as the new artwork of the selected track. nothing is written until Save
@@ -789,6 +851,8 @@ impl eframe::App for MyApp {
 
         self.load_selected_artwork(ctx);
 
+        self.show_clear_question(ctx);
+
         let keep_open_for_edits = self.keep_open_for_tag_edits(ctx);
 
         // --------------------------------------------------
@@ -895,15 +959,38 @@ impl eframe::App for MyApp {
 
                 ui.add_space(10.0);
 
-                // Only one file picker can be open at a time
-                let open_button = ui.add_enabled(
-                    self.file_picker.is_none(),
-                    egui::Button::new("Open files..."),
+                let buttons_size = egui::vec2(
+                    2.0 * TOP_BUTTON_SIZE.x + TOP_BUTTON_SPACING,
+                    TOP_BUTTON_SIZE.y,
                 );
 
-                if open_button.clicked() {
-                    self.open_file_picker(ctx, window);
-                }
+                ui.allocate_ui(buttons_size, |ui| {
+                    ui.spacing_mut().item_spacing.x = TOP_BUTTON_SPACING;
+
+                    ui.columns(2, |columns| {
+                        // Only one file picker can be open at a time
+                        let open_button = columns[0]
+                            .add_enabled_ui(self.file_picker.is_none(), |ui| {
+                                ui.add_sized(TOP_BUTTON_SIZE, egui::Button::new("Open files..."))
+                            })
+                            .inner;
+
+                        if open_button.clicked() {
+                            self.open_file_picker(ctx, window);
+                        }
+
+                        let clear_button = columns[1]
+                            .add_enabled_ui(self.can_clear(), |ui| {
+                                ui.add_sized(TOP_BUTTON_SIZE, egui::Button::new("Clear"))
+                            })
+                            .inner
+                            .on_hover_text("Empty the list. Your MP3 files are not deleted");
+
+                        if clear_button.clicked() {
+                            self.request_clear();
+                        }
+                    });
+                });
 
                 ui.add_space(10.0);
 
@@ -1265,6 +1352,32 @@ impl MyApp {
         });
     }
 
+    // asks before Clear discards edits
+    fn show_clear_question(&mut self, ctx: &egui::Context) {
+        if !self.confirm_clear {
+            return;
+        }
+
+        let unsaved = self.unsaved_track_count();
+
+        egui::Modal::new(egui::Id::new("confirm_clear")).show(ctx, |ui| {
+            ui.heading("Clear without saving?");
+            ui.add_space(5.0);
+            ui.label(format!("Files with unsaved tag edits: {unsaved}"));
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                if ui.button("Keep editing").clicked() {
+                    self.confirm_clear = false;
+                }
+
+                if ui.button("Discard edits and clear").clicked() {
+                    self.clear();
+                }
+            });
+        });
+    }
+
     // closing the window would silently lose edits, so ask first. returns true while the window
     // must stay open
     fn keep_open_for_tag_edits(&mut self, ctx: &egui::Context) -> bool {
@@ -1287,15 +1400,13 @@ impl MyApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        let unsaved = self
-            .tracks
-            .iter()
-            .filter(|track| track.has_unsaved_edits())
-            .count();
+        let unsaved = self.unsaved_track_count();
 
         if close_requested && unsaved > 0 && !self.discard_edits {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = true;
+            // Closing replaces the question about clearing, so that only one is shown
+            self.confirm_clear = false;
         }
 
         if !self.confirm_close {
@@ -1375,6 +1486,152 @@ mod colour_tests {
                 assert!(ratio >= 4.5, "{name} in {system_theme:?}: {ratio:.1}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+    use std::time::Instant;
+
+    // a folder with silent mp3s that have no tags, removed when the test ends
+    struct TestMp3s(PathBuf);
+
+    impl TestMp3s {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!(
+                "bpm-analyser-clear-{}-{name}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+
+        // 128 kbps at 44.1 kHz, about 38 frames per second
+        fn add(&self, name: &str, frame_count: usize) -> PathBuf {
+            let mut frame = vec![0u8; 417];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+
+            let path = self.0.join(name);
+            std::fs::write(&path, frame.repeat(frame_count)).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TestMp3s {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn clear_empties_the_window_and_leaves_the_files_alone() {
+        let files = TestMp3s::new("empties");
+        let ctx = egui::Context::default();
+        let mut app = MyApp::default();
+
+        // More files than threads, so that some are still queued
+        let paths: Vec<_> = (0..MAX_BPM_THREADS + 4)
+            .map(|index| files.add(&format!("{index}.mp3"), 400))
+            .collect();
+        let before: Vec<_> = paths.iter().map(|path| std::fs::read(path).unwrap()).collect();
+
+        // Hold every thread, so that no analysis can finish before the list is cleared
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        for _ in 0..MAX_BPM_THREADS {
+            let wait = Arc::clone(&wait);
+            app.bpm_pool.spawn(move || {
+                let _ = wait.lock().unwrap().recv();
+            });
+        }
+
+        for path in &paths {
+            app.add_file(&ctx, path.clone());
+        }
+        assert_eq!(app.tracks.len(), paths.len());
+
+        app.message = "Analysis failed".to_string();
+        app.request_clear();
+
+        assert!(app.tracks.is_empty());
+        assert!(app.selected_track_id.is_none());
+        assert!(app.saved_artwork.is_none());
+        assert_eq!(app.message, START_MESSAGE);
+
+        // Let the queue run out, then check that nothing was analysed or written
+        drop(release);
+        let (done, finished) = mpsc::channel();
+        app.bpm_pool.spawn_broadcast(move |_| {
+            let _ = done.send(());
+        });
+        assert_eq!(finished.iter().count(), MAX_BPM_THREADS);
+
+        assert!(app.bpm_receiver.try_recv().is_err());
+        for (path, before) in paths.iter().zip(before) {
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_cleared_file_can_be_added_and_analysed_again() {
+        let files = TestMp3s::new("again");
+        let path = files.add("song.mp3", 400);
+        let ctx = egui::Context::default();
+        let mut app = MyApp::default();
+
+        app.add_file(&ctx, path.clone());
+        let first_id = app.tracks[0].id;
+        app.clear();
+        app.add_file(&ctx, path);
+
+        assert_eq!(app.tracks.len(), 1);
+        let second_id = app.tracks[0].id;
+        assert_ne!(first_id, second_id);
+
+        // The new list has its own flag, so its analysis is not cancelled
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let BpmMessage::Finished(id, result) = app.bpm_receiver.recv_timeout(left).unwrap()
+                && id == second_id
+            {
+                if let Err(error) = result {
+                    assert_ne!(error, "Cleared from the list");
+                }
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn unsaved_edits_are_kept_until_the_question_is_answered() {
+        let files = TestMp3s::new("edits");
+        let ctx = egui::Context::default();
+        let mut app = MyApp::default();
+
+        app.add_file(&ctx, files.add("song.mp3", 40));
+        *app.tracks[0].edited_tags.get_mut(Field::Title) = "New title".to_string();
+
+        app.request_clear();
+        assert!(app.confirm_clear);
+        assert_eq!(app.tracks.len(), 1);
+
+        app.clear();
+        assert!(!app.confirm_clear);
+        assert!(app.tracks.is_empty());
+    }
+
+    #[test]
+    fn clear_waits_for_a_running_save() {
+        let files = TestMp3s::new("saving");
+        let ctx = egui::Context::default();
+        let mut app = MyApp::default();
+        assert!(app.can_clear());
+
+        app.add_file(&ctx, files.add("song.mp3", 40));
+        app.tracks[0].saving = true;
+        assert!(!app.can_clear());
     }
 }
 
