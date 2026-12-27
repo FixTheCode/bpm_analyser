@@ -486,6 +486,16 @@ fn read_mp3(path: PathBuf) -> Option<Mp3File> {
 // add app icon.
 // the png is embedded in the executable at compile time. there is no runtime dependency
 fn load_icon() -> egui::IconData {
+    // a Mac app made by build-mac.sh has its own icon, which macOS rounds to match the others. an
+    // icon set here would replace it. empty data leaves it alone
+    let in_mac_app = cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|path| {
+            path.parent().is_some_and(|folder| folder.ends_with("Contents/MacOS"))
+        });
+    if in_mac_app {
+        return egui::IconData::default();
+    }
+
     let bytes = include_bytes!("../assets/bpm-analyser.png");
 
     icon_data::from_png_bytes(bytes).expect("Failed to load application icon")
