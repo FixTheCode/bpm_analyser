@@ -7,6 +7,7 @@ A desktop app that finds the tempo (BPM) and musical key of your MP3s and saves 
 ## Features
 
 - Works out BPM and key for up to four MP3s at once.
+- Adds every MP3 in a folder you drop on the window, including those in its subfolders.
 - Fills in only what is missing. It never replaces a BPM or key that is already in the file.
 - Edits title, artist, album, album artist, year, genre, track number, disc number and comment.
 - Shows the cover art, and replaces it with an image you drop on the window.
@@ -59,7 +60,9 @@ The app is not approved by Apple, so macOS warns about it or blocks it if you se
 
 ## Use
 
-1. Select **Open files...** and choose your MP3s, or drop them onto the window.
+Dropping a folder starts the analysis of every MP3 in it that has no BPM or key, and saves the results in those files. Select **Clear** to stop.
+
+1. Select **Open files...** and choose your MP3s, or drop MP3s or folders onto the window. The result of a folder search is shown beside the buttons.
 2. Wait for the status of each file to change to **Complete**. Files that already have a BPM and key are complete at once.
 3. Select a file in the list to edit its tags.
 4. To change the cover art, drop an image anywhere on the window. It applies to the selected file.
@@ -98,14 +101,16 @@ The tests use generated MP3s with imitation DJ data, not files from real DJ soft
 - BPM and key can't be edited by hand or calculated again once they are in the file.
 - Single files can't be removed from the list. **Clear** removes all of them.
 - iPhone HEIC photos and AVIF images can't be used as cover art.
-- Dropping files onto the window doesn't work on Linux under Wayland. Use **Open files...** for MP3s. Cover art can't be changed there, because it has no button.
-- Adding many files at once can freeze the window briefly while they are checked.
+- Dropping files onto the window doesn't work on Linux under Wayland. Use **Open files...** for MP3s. Folders can't be added there. Cover art can't be changed there, because it has no button.
+- Adding many single files at once can freeze the window briefly while they are checked. Dropped folders are checked in the background.
+- Links and shortcuts to other folders are not followed when a dropped folder is searched.
 
 ## Code
 
 | File | Purpose |
 |---|---|
 | `src/main.rs` | The window, the file list, and the BPM and key analysis |
+| `src/folders.rs` | Finds the MP3s in a dropped folder |
 | `src/text_tags.rs` | Reads, checks and changes the text tags |
 | `src/artwork.rs` | Prepares and replaces the cover art |
 | `src/safe_save.rs` | Saves tags without risking the MP3 |
@@ -122,4 +127,4 @@ Run the tests with:
 cargo test
 ```
 
-The tests cover tags, cover art, saving and key names. They don't cover the window or the accuracy of the BPM and key.
+The tests cover tags, cover art, saving, key names, folder searches and clearing the list. They don't cover the window or the accuracy of the BPM and key.

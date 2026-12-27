@@ -1,4 +1,5 @@
-/// calculates BPM and key for mp3 files dropped onto the window or chosen with the Open files button. it will only calculate the the tags
+/// calculates BPM and key for mp3 files dropped onto the window or chosen with the Open files button. a dropped
+/// folder is searched for mp3 files, including all of its subfolders. it will only calculate the the tags
 /// are missing values
 ///
 /// we avoid unecessarily converting ID3v2.3 tags to v2.4. we preserve exisitng metadata whereever the library supports it.
@@ -18,6 +19,7 @@
 /// the cover art is shown beside the text tags. an image dropped onto the window becomes the new
 /// art of the selected file, and is also only written by Save.
 mod artwork;
+mod folders;
 mod safe_save;
 mod text_tags;
 
@@ -44,7 +46,7 @@ const APP_NAME: &str = "BPM Analyser";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // shown above the buttons when the list is empty
-const START_MESSAGE: &str = "Open MP3 files or drop them onto the window";
+const START_MESSAGE: &str = "Open MP3 files, or drop files or folders onto the window";
 
 const MAX_BPM_THREADS: usize = 4;
 
@@ -75,7 +77,7 @@ const MIN_WINDOW_WIDTH: f32 = 570.0 * FONT_SCALE;
 // space around the text in every button
 const BUTTON_PADDING: egui::Vec2 = egui::vec2(16.0, 8.0);
 
-// Open files and Clear are the same size, so that the pair can be centred
+// Open files and Clear are the same size
 const TOP_BUTTON_SIZE: egui::Vec2 = egui::vec2(110.0 * FONT_SCALE, 30.0 * FONT_SCALE);
 const TOP_BUTTON_SPACING: f32 = 8.0;
 
@@ -107,6 +109,52 @@ enum BpmMessage {
     ArtworkLoaded(usize, Result<Option<egui::ColorImage>, String>),
     // a dropped image that is ready to be saved: the JPEG and its thumbnail
     ArtworkPrepared(usize, Result<(Vec<u8>, egui::ColorImage), String>),
+    // one result from a dropped folder. None means it could not be read. the flag is the one that
+    // Clear sets, so results that were already on their way can be ignored
+    FolderFile(Arc<AtomicBool>, Option<Mp3File>),
+    FolderSearched(Arc<AtomicBool>),
+}
+
+// what we read from an mp3 before it is added to the list
+struct Mp3File {
+    path: PathBuf,
+    bpm: Option<f32>,
+    key: Option<String>,
+    tags: TextTags,
+    tag_error: Option<String>,
+}
+
+// progress of the dropped folders, shown beside the buttons
+struct FolderSearch {
+    // the folder's name, or the number of folders
+    name: String,
+    folder_count: usize,
+    // a second folder can be dropped before the first is finished
+    running: usize,
+    added: usize,
+    already_listed: usize,
+    unreadable: usize,
+}
+
+impl FolderSearch {
+    fn summary(&self) -> String {
+        if self.running > 0 {
+            return format!("Searching {}: {} added", self.name, self.added);
+        }
+
+        if self.added + self.already_listed + self.unreadable == 0 {
+            return format!("No MP3 files in {}", self.name);
+        }
+
+        let mut text = format!("{}: {} added", self.name, self.added);
+        if self.already_listed > 0 {
+            text += &format!(", {} already listed", self.already_listed);
+        }
+        if self.unreadable > 0 {
+            text += &format!(", {} could not be read", self.unreadable);
+        }
+        text
+    }
 }
 
 // artwork that was dropped but not saved yet
@@ -167,12 +215,15 @@ struct MyApp {
     // present while the file picker is open. receives None if nothing was chosen
     file_picker: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
 
+    // the last folders that were dropped
+    folder_search: Option<FolderSearch>,
+
     next_track_id: usize,
 
     // Thread pool for concurrent BPM calculations
     bpm_pool: ThreadPool,
 
-    // set by Clear to stop the analysis of the files it removed. each new list gets a new flag
+    // set by Clear to stop the folder search, and the analysis of the files it removed. each new list gets a new flag
     analysis_cancelled: Arc<AtomicBool>,
 
     // track shown in the tag editor
@@ -371,7 +422,7 @@ fn update_audio_tags(
 
 // check the file is an actual mp3 file using Symphonia
 //TODO: update to decode audio packet rather than just header data
-//TODO: move validation into Rayon worker pool so the GUI remains responsive even during large batches.
+//TODO: single files are still validated on the GUI thread. only dropped folders are read in the background.
 fn is_valid_mp3(path: &Path) -> bool {
     // Open the file
     let file = match std::fs::File::open(path) {
@@ -409,6 +460,29 @@ fn is_valid_mp3(path: &Path) -> bool {
         .is_ok()
 }
 
+// check an mp3 and read its metadata
+fn read_mp3(path: PathBuf) -> Option<Mp3File> {
+    // Validate the actual audio format
+    if !is_valid_mp3(&path) {
+        return None;
+    }
+
+    let (bpm, key) = read_audio_tags(&path);
+
+    let (tags, tag_error) = match TextTags::read(&path) {
+        Ok(tags) => (tags, None),
+        Err(error) => (TextTags::default(), Some(error.to_string())),
+    };
+
+    Some(Mp3File {
+        path,
+        bpm,
+        key,
+        tags,
+        tag_error,
+    })
+}
+
 // add app icon.
 // the png is embedded in the executable at compile time. there is no runtime dependency
 fn load_icon() -> egui::IconData {
@@ -435,6 +509,7 @@ impl Default for MyApp {
             bpm_sender: sender,
             bpm_receiver: receiver,
             file_picker: None,
+            folder_search: None,
             next_track_id: 0,
             bpm_pool,
             analysis_cancelled: Arc::default(),
@@ -450,38 +525,119 @@ impl Default for MyApp {
 }
 
 impl MyApp {
-    // validate an mp3 and add it to the list. used by both drag-and-drop and the file picker
+    // validate an mp3 and add it to the list. used by both drag-and-drop and the file picker.
+    // files in a dropped folder go through add_folders instead
     fn add_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.pending_saves.is_closing() {
             return;
         }
 
-        // Validate the actual audio format
-        if !is_valid_mp3(&path) {
-            self.message = "Invalid MP3 file or unsupported audio format".to_string();
-
-            return;
-        }
-
-        // Check file exists
-        if !path.is_file() {
-            self.message = "Invalid MP3 file".to_string();
-
-            return;
-        }
-
         // Check whether the file is already in the list
-        if self.tracks.iter().any(|track| track.path == path) {
+        if self.is_listed(&path) {
             return;
-        };
+        }
 
-        // Read existing metadata
-        let (bpm, key) = read_audio_tags(&path);
+        match read_mp3(path) {
+            Some(file) => self.add_track(ctx, file),
+            None => {
+                self.message = "Invalid MP3 file or unsupported audio format".to_string();
+            }
+        }
+    }
 
-        let (saved_tags, tag_error) = match TextTags::read(&path) {
-            Ok(tags) => (tags, None),
-            Err(error) => (TextTags::default(), Some(error.to_string())),
+    fn is_listed(&self, path: &Path) -> bool {
+        self.tracks.iter().any(|track| track.path == path)
+    }
+
+    // search dropped folders in the background, because a music library can take a while to read
+    fn add_folders(&mut self, ctx: &egui::Context, folders: Vec<PathBuf>) {
+        if folders.is_empty() || self.pending_saves.is_closing() {
+            return;
+        }
+
+        // Folders dropped during a search are counted together with it
+        let mut search = self
+            .folder_search
+            .take()
+            .filter(|search| search.running > 0)
+            .unwrap_or(FolderSearch {
+                name: String::new(),
+                folder_count: 0,
+                running: 0,
+                added: 0,
+                already_listed: 0,
+                unreadable: 0,
+            });
+
+        search.running += 1;
+        search.folder_count += folders.len();
+        search.name = if search.folder_count == 1 {
+            // A whole drive has no name
+            let folder = &folders[0];
+            let name = folder.file_name().unwrap_or(folder.as_os_str());
+            name.to_string_lossy().to_string()
+        } else {
+            format!("{} folders", search.folder_count)
         };
+        self.folder_search = Some(search);
+
+        let sender = self.bpm_sender.clone();
+        let ctx = ctx.clone();
+        let pending_saves = Arc::clone(&self.pending_saves);
+        let cancelled = Arc::clone(&self.analysis_cancelled);
+
+        std::thread::spawn(move || {
+            for folder in folders {
+                folders::walk(&folder, |found| {
+                    if cancelled.load(Ordering::SeqCst) || pending_saves.is_closing() {
+                        return false;
+                    }
+
+                    let file = match found {
+                        folders::Found::Mp3(path) => read_mp3(path),
+                        folders::Found::Unreadable => None,
+                    };
+
+                    let _ = sender.send(BpmMessage::FolderFile(Arc::clone(&cancelled), file));
+                    ctx.request_repaint();
+
+                    true
+                });
+            }
+
+            let _ = sender.send(BpmMessage::FolderSearched(cancelled));
+            ctx.request_repaint();
+        });
+    }
+
+    // add an mp3 from a dropped folder to the list
+    fn receive_folder_file(&mut self, ctx: &egui::Context, file: Option<Mp3File>) {
+        let listed = file.as_ref().is_some_and(|file| self.is_listed(&file.path));
+
+        if let Some(search) = &mut self.folder_search {
+            match &file {
+                None => search.unreadable += 1,
+                Some(_) if listed => search.already_listed += 1,
+                Some(_) => search.added += 1,
+            }
+        }
+
+        if let Some(file) = file
+            && !listed
+        {
+            self.add_track(ctx, file);
+        }
+    }
+
+    // add a file to the list and start its analysis if it needs one
+    fn add_track(&mut self, ctx: &egui::Context, file: Mp3File) {
+        let Mp3File {
+            path,
+            bpm,
+            key,
+            tags: saved_tags,
+            tag_error,
+        } = file;
 
         // Determine whether analysis is needed
         let needs_analysis = bpm.is_none() || key.is_none();
@@ -582,6 +738,7 @@ impl MyApp {
         self.tracks.clear();
         self.selected_track_id = None;
         self.saved_artwork = None;
+        self.folder_search = None;
         self.confirm_clear = false;
         self.message = START_MESSAGE.to_string();
     }
@@ -825,6 +982,20 @@ impl eframe::App for MyApp {
                     }
                 }
 
+                BpmMessage::FolderFile(cancelled, file) => {
+                    if !cancelled.load(Ordering::SeqCst) {
+                        self.receive_folder_file(ctx, file);
+                    }
+                }
+
+                BpmMessage::FolderSearched(cancelled) => {
+                    if !cancelled.load(Ordering::SeqCst)
+                        && let Some(search) = &mut self.folder_search
+                    {
+                        search.running -= 1;
+                    }
+                }
+
                 BpmMessage::ArtworkPrepared(track_id, result) => {
                     if let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) {
                         track.preparing_artwork = false;
@@ -884,9 +1055,15 @@ impl eframe::App for MyApp {
 
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
 
-        let (images, music): (Vec<_>, Vec<_>) = dropped_files
+        let (folders, files): (Vec<_>, Vec<_>) = dropped_files
             .into_iter()
             .filter_map(|file| file.path)
+            .partition(|path| path.is_dir());
+
+        self.add_folders(ctx, folders);
+
+        let (images, music): (Vec<_>, Vec<_>) = files
+            .into_iter()
             .partition(|path| artwork::is_image(path));
 
         for path in music {
@@ -950,7 +1127,7 @@ impl eframe::App for MyApp {
 
                 // Status message
                 if hovering_file {
-                    ui.label("Release MP3 Files");
+                    ui.label("Release to add MP3 files");
                 } else if hovering_image && self.selected_track_id.is_some() {
                     ui.label("Release to replace the artwork");
                 } else {
@@ -958,46 +1135,54 @@ impl eframe::App for MyApp {
                 }
 
                 ui.add_space(10.0);
-
-                let buttons_size = egui::vec2(
-                    2.0 * TOP_BUTTON_SIZE.x + TOP_BUTTON_SPACING,
-                    TOP_BUTTON_SIZE.y,
-                );
-
-                ui.allocate_ui(buttons_size, |ui| {
-                    ui.spacing_mut().item_spacing.x = TOP_BUTTON_SPACING;
-
-                    ui.columns(2, |columns| {
-                        // Only one file picker can be open at a time
-                        let open_button = columns[0]
-                            .add_enabled_ui(self.file_picker.is_none(), |ui| {
-                                ui.add_sized(TOP_BUTTON_SIZE, egui::Button::new("Open files..."))
-                            })
-                            .inner;
-
-                        if open_button.clicked() {
-                            self.open_file_picker(ctx, window);
-                        }
-
-                        let clear_button = columns[1]
-                            .add_enabled_ui(self.can_clear(), |ui| {
-                                ui.add_sized(TOP_BUTTON_SIZE, egui::Button::new("Clear"))
-                            })
-                            .inner
-                            .on_hover_text("Empty the list. Your MP3 files are not deleted");
-
-                        if clear_button.clicked() {
-                            self.request_clear();
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                ui.separator();
-
-                ui.add_space(10.0);
             });
+
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                // Line the buttons up with the text in the list and the tag editor
+                ui.add_space(f32::from(CONTENT_PADDING) - BORDER_WIDTH_NORMAL);
+                ui.spacing_mut().item_spacing.x = TOP_BUTTON_SPACING;
+
+                // Only one file picker can be open at a time
+                let open_button = ui
+                    .add_enabled_ui(self.file_picker.is_none(), |ui| {
+                        ui.add_sized(TOP_BUTTON_SIZE, egui::Button::new("Open files..."))
+                    })
+                    .inner;
+
+                if open_button.clicked() {
+                    self.open_file_picker(ctx, window);
+                }
+
+                let clear_button = ui
+                    .add_enabled_ui(self.can_clear(), |ui| {
+                        ui.add_sized(TOP_BUTTON_SIZE, egui::Button::new("Clear"))
+                    })
+                    .inner
+                    .on_hover_text("Empty the list. Your MP3 files are not deleted");
+
+                if clear_button.clicked() {
+                    self.request_clear();
+                }
+
+                if let Some(search) = &self.folder_search {
+                    ui.add_space(TOP_BUTTON_SPACING);
+
+                    if search.running > 0 {
+                        ui.spinner();
+                    }
+
+                    // Long folder names are shortened. hover shows the full text
+                    ui.add(egui::Label::new(search.summary()).truncate());
+                }
+            });
+
+            ui.add_space(10.0);
+
+            ui.separator();
+
+            ui.add_space(10.0);
 
             // --------------------------------------------------
             // 6. Results table
@@ -1140,11 +1325,11 @@ impl eframe::App for MyApp {
 
                     ui.add_space(15.0);
 
-                    ui.heading("Drop MP3 Files Here");
+                    ui.heading("Drop MP3 Files or Folders Here");
 
                     ui.add_space(10.0);
 
-                    ui.label("Drag one or more MP3 files onto this window, or use Open files");
+                    ui.label("Folders are searched for MP3 files, including their subfolders");
                 });
             }
         });
@@ -1632,6 +1817,121 @@ mod clear_tests {
         app.add_file(&ctx, files.add("song.mp3", 40));
         app.tracks[0].saving = true;
         assert!(!app.can_clear());
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    // a folder of its own for each test, removed when the test ends
+    struct TestFolder(PathBuf);
+
+    impl TestFolder {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!(
+                "bpm-analyser-drop-{}-{name}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(folder.join("album/disc 2")).unwrap();
+            Self(folder)
+        }
+
+        // a silent mp3 that already has a BPM and key, so it needs no analysis
+        fn add_mp3(&self, name: &str) -> PathBuf {
+            let mut frame = vec![0u8; 417];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+
+            let path = self.0.join(name);
+            std::fs::write(&path, frame.repeat(40)).unwrap();
+
+            let mut tag = Tag::new();
+            tag.set_text("TBPM", "120");
+            tag.set_text("TKEY", "Am");
+            tag.write_to_path(&path, id3::Version::Id3v23).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // does what update does with these messages, until the search has finished
+    fn finish_search(app: &mut MyApp, ctx: &egui::Context) {
+        while app.folder_search.as_ref().is_some_and(|search| search.running > 0) {
+            match app.bpm_receiver.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BpmMessage::FolderFile(_, file) => app.receive_folder_file(ctx, file),
+                BpmMessage::FolderSearched(_) => app.folder_search.as_mut().unwrap().running -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_adds_its_mp3s_once_and_counts_the_rest() {
+        let folder = TestFolder::new("counts");
+        let listed = folder.add_mp3("1.mp3");
+        folder.add_mp3("album/2.mp3");
+        folder.add_mp3("album/disc 2/3.mp3");
+        std::fs::write(folder.0.join("fake.mp3"), b"not audio").unwrap();
+        std::fs::write(folder.0.join("album/cover.jpg"), b"").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = MyApp::default();
+        app.add_file(&ctx, listed);
+
+        app.add_folders(&ctx, vec![folder.0.clone()]);
+        finish_search(&mut app, &ctx);
+
+        let names: Vec<_> = app.tracks.iter().map(|track| track.file_name.as_str()).collect();
+        assert_eq!(names, ["1.mp3", "2.mp3", "3.mp3"]);
+
+        let summary = app.folder_search.as_ref().unwrap().summary();
+        assert!(
+            summary.ends_with(": 2 added, 1 already listed, 1 could not be read"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn an_empty_folder_says_so() {
+        let folder = TestFolder::new("empty");
+        let ctx = egui::Context::default();
+        let mut app = MyApp::default();
+
+        app.add_folders(&ctx, vec![folder.0.clone()]);
+        finish_search(&mut app, &ctx);
+
+        assert!(app.tracks.is_empty());
+        let summary = app.folder_search.as_ref().unwrap().summary();
+        assert!(summary.starts_with("No MP3 files in "), "{summary}");
+    }
+
+    #[test]
+    fn clear_cancels_a_search() {
+        let folder = TestFolder::new("cancel");
+        folder.add_mp3("1.mp3");
+        let ctx = egui::Context::default();
+        let mut app = MyApp::default();
+
+        app.add_folders(&ctx, vec![folder.0.clone()]);
+        app.clear();
+        assert!(app.folder_search.is_none());
+
+        // Whatever the search still sends is marked as cancelled, so update ignores it
+        loop {
+            match app.bpm_receiver.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BpmMessage::FolderFile(cancelled, _) => assert!(cancelled.load(Ordering::SeqCst)),
+                BpmMessage::FolderSearched(cancelled) => {
+                    assert!(cancelled.load(Ordering::SeqCst));
+                    break;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
