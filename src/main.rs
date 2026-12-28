@@ -1,3 +1,4 @@
+#! [cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 /// calculates BPM and key for mp3 files dropped onto the window or chosen with the Open files button. a dropped
 /// folder is searched for mp3 files, including all of its subfolders. it will only calculate the the tags
 /// are missing values
