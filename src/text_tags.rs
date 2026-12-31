@@ -82,7 +82,7 @@ impl TextTags {
         }
     }
 
-    fn from_tag(tag: &Tag) -> Self {
+    pub fn from_tag(tag: &Tag) -> Self {
         let mut tags = Self::default();
 
         for field in Field::ALL {

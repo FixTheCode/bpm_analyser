@@ -11,10 +11,11 @@ A desktop app that finds the tempo (BPM) and musical key of your MP3s and saves 
 - Fills in only what is missing. It never replaces a BPM or key that is already in the file.
 - Edits title, artist, album, album artist, year, genre, track number, disc number and comment.
 - Shows the cover art, and replaces it with an image you drop on the window.
+- Puts the same cover art, album, year, artist, genre or comment in every file in the list, after you confirm.
 - Empties the list with one button, without touching the MP3s.
 - Saves through a checked copy, so an interrupted save leaves the original MP3 intact.
 
-**BPM and key are saved automatically.** If either is missing, the app writes it to the MP3 as soon as the analysis finishes. Other edits are written only when you select **Save**.
+**BPM and key are saved automatically.** If either is missing, the app writes it to the MP3 as soon as the analysis finishes. Other edits are written only when you select **Save**, or confirm a change in **Advanced**.
 
 ## Build and run
 
@@ -69,6 +70,22 @@ Dropping a folder starts the analysis of every MP3 in it that has no BPM or key,
 5. Select **Save**, or **Undo edits** to go back to what is in the file.
 6. Select **Clear** to empty the window and start again. Your MP3s are not deleted. Files that are still being analysed are left without the missing BPM or key, and the app asks first if you have unsaved edits.
 
+### Change every file at once
+
+1. Select the file whose values you want to start from, then select **Advanced**. It is available when files are listed and no save or folder search is running.
+2. Tick the items to change: artwork, album, year, artist, genre or comment. Typing a value ticks its box. Items without a tick stay as they are in each file.
+3. For new artwork, select **Choose image...** or drop an image on the window.
+4. Select **Apply to ... files...**. The next page lists the new values and asks you to confirm.
+5. Select **Change all ... files**. **Stop** ends the change early, but files that are already changed stay changed.
+
+![The Advanced window with artwork, album, year and genre ticked](docs/advanced.png)
+
+- **This can't be undone.** The old values are not kept anywhere.
+- **A ticked item with an empty box is removed from every file.** The confirmation page shows this in red. Artwork can't be removed.
+- **Artwork that comes from the selected file is copied exactly** if it is a JPEG or PNG. Other formats, and images you choose or drop, become an 800 x 800 JPEG.
+- **Unsaved edits of the ticked items are replaced.** Unsaved edits of other items are kept.
+- If a file can't be changed, the app says why and carries on with the rest.
+
 A star beside a file name marks edits that are not saved yet. The app asks before it closes with unsaved edits.
 
 **Failed** means that the analysis or its save did not work, or that no BPM or no key was found. A message at the top of the window gives the reason if there was an error.
@@ -101,7 +118,7 @@ The tests use generated MP3s with imitation DJ data, not files from real DJ soft
 - BPM and key can't be edited by hand or calculated again once they are in the file.
 - Single files can't be removed from the list. **Clear** removes all of them.
 - iPhone HEIC photos and AVIF images can't be used as cover art.
-- Dropping files onto the window doesn't work on Linux under Wayland. Use **Open files...** for MP3s. Folders can't be added there. Cover art can't be changed there, because it has no button.
+- Dropping files onto the window doesn't work on Linux under Wayland. Use **Open files...** for MP3s. Folders can't be added there. Cover art can only be changed there for every file, with **Choose image...** in **Advanced**.
 - Adding many single files at once can freeze the window briefly while they are checked. Dropped folders are checked in the background.
 - Links and shortcuts to other folders are not followed when a dropped folder is searched.
 
@@ -110,6 +127,7 @@ The tests use generated MP3s with imitation DJ data, not files from real DJ soft
 | File | Purpose |
 |---|---|
 | `src/main.rs` | The window, the file list, and the BPM and key analysis |
+| `src/advanced.rs` | The Advanced window, which changes every file in the list |
 | `src/folders.rs` | Finds the MP3s in a dropped folder |
 | `src/text_tags.rs` | Reads, checks and changes the text tags |
 | `src/artwork.rs` | Prepares and replaces the cover art |
@@ -117,6 +135,8 @@ The tests use generated MP3s with imitation DJ data, not files from real DJ soft
 | `src/safe_save_tests.rs` | Tests for saving |
 | `assets/bpm-analyser.png` | The window icon, which the build needs |
 | `assets/bpm-analyser.icns` | The icon of the Mac app |
+| `assets/bpm-analyser.ico` | The icon of the Windows program |
+| `build.rs` | Puts the icon in the Windows program |
 | `build-mac.sh` | Builds the Mac app |
 
 The analysis itself comes from the [bpm-key](https://crates.io/crates/bpm-key) library.
@@ -127,4 +147,4 @@ Run the tests with:
 cargo test
 ```
 
-The tests cover tags, cover art, saving, key names, folder searches and clearing the list. They don't cover the window or the accuracy of the BPM and key.
+The tests cover tags, cover art, saving, key names, folder searches, clearing the list and changing every file. They don't cover the window or the accuracy of the BPM and key.

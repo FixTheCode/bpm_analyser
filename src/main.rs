@@ -19,11 +19,16 @@
 ///
 /// the cover art is shown beside the text tags. an image dropped onto the window becomes the new
 /// art of the selected file, and is also only written by Save.
+///
+/// the Advanced window puts the same artwork and text tags in every file in the list. it asks the
+/// user to confirm first.
+mod advanced;
 mod artwork;
 mod folders;
 mod safe_save;
 mod text_tags;
 
+use advanced::{Advanced, BulkMessage};
 use safe_save::{PendingSaves, edit_tag};
 use text_tags::{Field, TextTags};
 
@@ -78,7 +83,7 @@ const MIN_WINDOW_WIDTH: f32 = 570.0 * FONT_SCALE;
 // space around the text in every button
 const BUTTON_PADDING: egui::Vec2 = egui::vec2(16.0, 8.0);
 
-// Open files and Clear are the same size
+// Open files, Clear and Advanced are the same size
 const TOP_BUTTON_SIZE: egui::Vec2 = egui::vec2(110.0 * FONT_SCALE, 30.0 * FONT_SCALE);
 const TOP_BUTTON_SPACING: f32 = 8.0;
 
@@ -114,6 +119,8 @@ enum BpmMessage {
     // Clear sets, so results that were already on their way can be ignored
     FolderFile(Arc<AtomicBool>, Option<Mp3File>),
     FolderSearched(Arc<AtomicBool>),
+    // everything the Advanced window waits for
+    Bulk(BulkMessage),
 }
 
 // what we read from an mp3 before it is added to the list
@@ -231,6 +238,9 @@ struct MyApp {
     selected_track_id: Option<usize>,
     // only the selected track's artwork is kept in memory, together with its track id
     saved_artwork: Option<(usize, SavedArtwork)>,
+
+    // changes every file in the list. present while its window is open
+    advanced: Option<Advanced>,
 
     // clearing the list with unsaved edits asks first
     confirm_clear: bool,
@@ -526,6 +536,7 @@ impl Default for MyApp {
             analysis_cancelled: Arc::default(),
             selected_track_id: None,
             saved_artwork: None,
+            advanced: None,
             confirm_clear: false,
             confirm_close: false,
             close_after_save: false,
@@ -1007,6 +1018,8 @@ impl eframe::App for MyApp {
                     }
                 }
 
+                BpmMessage::Bulk(message) => self.receive_bulk(ctx, message),
+
                 BpmMessage::ArtworkPrepared(track_id, result) => {
                     if let Some(track) = self.tracks.iter_mut().find(|track| track.id == track_id) {
                         track.preparing_artwork = false;
@@ -1086,7 +1099,11 @@ impl eframe::App for MyApp {
         if images.len() > 1 {
             self.message = "Drop one image at a time".to_string();
         } else if let Some(path) = images.into_iter().next() {
-            self.add_artwork(ctx, path);
+            if self.advanced.is_some() {
+                self.add_bulk_artwork(ctx, path);
+            } else {
+                self.add_artwork(ctx, path);
+            }
         }
 
         self.receive_picked_files(ctx);
@@ -1130,7 +1147,10 @@ impl eframe::App for MyApp {
         // 5. Draw GUI
         // --------------------------------------------------
 
-        self.show_tag_editor(ctx, hovering_image);
+        // While the Advanced window is open, a dropped image goes there
+        self.show_tag_editor(ctx, hovering_image && self.advanced.is_none());
+
+        self.show_advanced(ctx, window, hovering_image);
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
@@ -1139,7 +1159,10 @@ impl eframe::App for MyApp {
                 // Status message
                 if hovering_file {
                     ui.label("Release to add MP3 files");
-                } else if hovering_image && self.selected_track_id.is_some() {
+                } else if hovering_image
+                    && self.selected_track_id.is_some()
+                    && self.advanced.is_none()
+                {
                     ui.label("Release to replace the artwork");
                 } else {
                     ui.label(&self.message);
@@ -1175,6 +1198,17 @@ impl eframe::App for MyApp {
 
                 if clear_button.clicked() {
                     self.request_clear();
+                }
+
+                let advanced_button = ui
+                    .add_enabled_ui(self.can_open_advanced(), |ui| {
+                        ui.add_sized(TOP_BUTTON_SIZE, egui::Button::new("Advanced"))
+                    })
+                    .inner
+                    .on_hover_text("Change the artwork or tags of every file in the list");
+
+                if advanced_button.clicked() {
+                    self.open_advanced(ctx);
                 }
 
                 if let Some(search) = &self.folder_search {

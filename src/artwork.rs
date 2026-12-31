@@ -7,7 +7,7 @@ use id3::{ErrorKind, Tag, TagLike};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbaImage};
 
 use std::error::Error;
 use std::io::{BufRead, Cursor, Seek};
@@ -27,6 +27,13 @@ const IMAGE_EXTENSIONS: [&str; 12] = [
     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif", "avif",
 ];
 
+/// The formats that `prepare` can read, for the file picker.
+pub fn readable_extensions() -> impl Iterator<Item = &'static str> {
+    IMAGE_EXTENSIONS
+        .into_iter()
+        .filter(|extension| !["heic", "heif", "avif"].contains(extension))
+}
+
 /// Tells dropped artwork from dropped music by the file name.
 pub fn is_image(path: &Path) -> bool {
     path.extension()
@@ -40,7 +47,11 @@ pub fn is_image(path: &Path) -> bool {
 
 /// Turns an image file into the JPEG that is stored in the mp3.
 pub fn prepare(path: &Path) -> Result<Vec<u8>> {
-    let (image, colour_profile) = decode(ImageReader::open(path)?)?;
+    prepare_image(ImageReader::open(path)?)
+}
+
+fn prepare_image<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<Vec<u8>> {
+    let (image, colour_profile) = decode(reader)?;
 
     let side = image.width().min(image.height());
     let left = (image.width() - side) / 2;
@@ -69,6 +80,30 @@ pub fn thumbnail(bytes: &[u8]) -> Result<RgbaImage> {
     Ok(image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).into_rgba8())
 }
 
+/// A picture that is ready to be stored as the front cover.
+#[derive(Clone)]
+pub struct Cover {
+    pub mime_type: &'static str,
+    pub data: Vec<u8>,
+}
+
+impl Cover {
+    /// For an image that `prepare` made.
+    pub fn from_prepared(jpeg: Vec<u8>) -> Self {
+        Self { mime_type: "image/jpeg", data: jpeg }
+    }
+
+    /// For a cover that is already in an mp3. A JPEG or PNG is used exactly as it is, so that
+    /// copying it to other files doesn't lower its quality. Other formats become an 800x800 JPEG.
+    pub fn from_mp3(data: Vec<u8>) -> Result<Self> {
+        match image::guess_format(&data)? {
+            ImageFormat::Jpeg => Ok(Self::from_prepared(data)),
+            ImageFormat::Png => Ok(Self { mime_type: "image/png", data }),
+            _ => Ok(Self::from_prepared(prepare_image(ImageReader::new(Cursor::new(data)))?)),
+        }
+    }
+}
+
 /// Reads the cover stored in an mp3. None means it has no artwork.
 pub fn read_cover(path: &Path) -> Result<Option<Vec<u8>>> {
     let tag = match Tag::read_from_path(path) {
@@ -77,16 +112,33 @@ pub fn read_cover(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) => return Err(error.into()),
     };
 
-    let picture = [PictureType::CoverFront, PictureType::Other]
+    Ok(main_picture(&tag).map(|picture| picture.data.clone()))
+}
+
+fn main_picture(tag: &Tag) -> Option<&Picture> {
+    [PictureType::CoverFront, PictureType::Other]
         .into_iter()
         .find_map(|kind| tag.pictures().find(|picture| picture.picture_type == kind))
-        .or_else(|| tag.pictures().next());
+        .or_else(|| tag.pictures().next())
+}
 
-    Ok(picture.map(|picture| picture.data.clone()))
+/// Like `replace_cover`, but leaves a file that already shows this cover alone. Returns whether
+/// anything changed.
+pub fn set_cover(tag: &mut Tag, cover: &Cover) -> bool {
+    if main_picture(tag).is_some_and(|picture| picture.data == cover.data) {
+        return false;
+    }
+
+    put_cover(tag, cover.mime_type, &cover.data);
+    true
 }
 
 /// Replaces the front cover. Back covers, artist photos and other pictures are kept.
 pub fn replace_cover(tag: &mut Tag, jpeg: &[u8]) {
+    put_cover(tag, "image/jpeg", jpeg);
+}
+
+fn put_cover(tag: &mut Tag, mime_type: &str, data: &[u8]) {
     let has_front_cover = tag
         .pictures()
         .any(|picture| picture.picture_type == PictureType::CoverFront);
@@ -99,10 +151,10 @@ pub fn replace_cover(tag: &mut Tag, jpeg: &[u8]) {
     });
 
     tag.add_frame(Picture {
-        mime_type: "image/jpeg".to_string(),
+        mime_type: mime_type.to_string(),
         picture_type: PictureType::CoverFront,
         description: String::new(),
-        data: jpeg.to_vec(),
+        data: data.to_vec(),
     });
 }
 
